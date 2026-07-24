@@ -71,6 +71,7 @@ enum States {
     selectPiece,
     selectDest1,
     selectDest2,
+    quantumConfirm,
     gameEnded
 };
 

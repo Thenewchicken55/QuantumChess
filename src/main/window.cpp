@@ -81,7 +81,7 @@ void Window::highlightCheckedKing() {
 }
 
 void Window::highlightMovesSelected() {
-    if (gameState == selectDest1 || gameState == selectDest2)
+    if (gameState == selectDest1 || gameState == selectDest2 || (gameState == selectDest1 && dragging))
         for (auto& cur : validMovePositions) highlightSquare(cur, RED);
     switch (gameState) {
     case selectDest2: highlightSquare(moves.m1.end, PURPLE);
@@ -168,8 +168,10 @@ void Window::renderGame() {
         highlightSquare(lastMove.start, Fade(YELLOW,0.3f));
         highlightSquare(lastMove.end, Fade(YELLOW,0.3f));
     }
-    for (const auto& cur : game.getPieces())
+    for (const auto& cur : game.getPieces()) {
+        if (dragging && cur.first == dragStart) continue;
         drawPiece(cur.second, getSquarePosition(cur.first));
+    }
     drawSuperpositionGhosts();
     highlightSquare(getSquare(getMouse()));
     highlightMovesSelected();
@@ -197,6 +199,15 @@ void Window::renderGame() {
     }
     if (showDebug) drawDebugOverlay();
     drawPromotionDialog();
+    drawCommitDialog();
+    if (dragging) {
+        float sq = boardWidth / 8;
+        int pieceID = game.getPieceID(dragStart);
+        if (pieceID == InvalidPiece && game.isSuperpositionOriginal(dragStart))
+            pieceID = game.getSuperposition().pieceType;
+        if (pieceID != InvalidPiece)
+            drawPiece(pieceID, {dragMousePos.x - sq/2, dragMousePos.y - sq/2}, 0.8f);
+    }
     EndDrawing();
 }
 
@@ -392,6 +403,48 @@ void Window::pollEvents() {
         if (IsKeyPressed(KEY_Q)&&!gameOver&&!waitingForOpponent) { quantumMode=!quantumMode; audio.playButtonClick(); }
         if (IsKeyPressed(KEY_F)&&!gameOver&&!waitingForOpponent&&!isNetworkGame()) { boardFlipped=!boardFlipped; audio.playButtonClick(); }
         if (IsKeyPressed(KEY_M)) { audioEnabled=!audioEnabled; audio.setVolume(audioEnabled?1.0f:0.0f); }
+        if (gameState==quantumConfirm && IsKeyPressed(KEY_ESCAPE)) {
+            validMovePositions.clear(); moves={}; gameState=selectPiece; dragging=false;
+        }
+        if (dragging) dragMousePos = getMouse();
+        if (gameState==selectDest1 && dragging && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+            Pos up = getSquare(getMouse());
+            if (up.row != -1 && std::find(validMovePositions.begin(), validMovePositions.end(), up) != validMovePositions.end()) {
+                dragging = false;
+                bool isOpponentGhost = game.isSuperpositionSquare(up) && game.hasActiveSuperposition() && game.getSuperposition().color != currentPlayer;
+                if (isOpponentGhost) {
+                    Pos orig = game.getSuperposition().originalPos;
+                    Pos result = game.collapseSuperposition();
+                    lastMove = {orig, result};
+                    if (result == up) {
+                        Move mv = {moves.m1.start, result}; game.movePiece(mv); lastMove = mv; audio.playCapture();
+                        sendNetworkMove(mv, NetMsgType::Move);
+                    } else {
+                        audio.playMiss();
+                        sendNetworkMove({{-1,-1},{-1,-1}}, NetMsgType::Miss);
+                    }
+                    validMovePositions.clear(); endTurn();
+                } else {
+                    moves.m1.end = up;
+                    if (quantumMode) { audio.playButtonClick(); gameState = selectDest2; }
+                    else {
+                        validMovePositions.clear();
+                        if (game.isSuperpositionSquare(moves.m1.end) && game.hasActiveSuperposition()) {
+                            game.collapseToPosition(moves.m1.end); lastMove = moves.m1;
+                            sendNetworkMove(moves.m1, NetMsgType::Move);
+                            endTurn();
+                        } else {
+                            executeNormalMove(moves.m1);
+                        }
+                    }
+                }
+            } else {
+                dragging = false;
+                validMovePositions.clear();
+                moves = {};
+                gameState = selectPiece;
+            }
+        }
         if (isNetworkGame()) processNetworkMessages();
         if (waitingForOpponent) return;
         if (passClickRequired) { if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) passClickRequired=false; return; }
@@ -478,29 +531,7 @@ void Window::handleLeftMouseDown() {
     switch (gameState) {
 
     case selectPiece: {
-        // Opponent ghost → collapse attempt
-        if (game.isSuperpositionSquare(sp)&&game.hasActiveSuperposition()&&game.getSuperposition().color!=currentPlayer) {
-            Pos orig=game.getSuperposition().originalPos;
-            Pos result=game.collapseSuperposition();
-            lastMove={orig,result};
-            if (result==sp) {
-                Move mv={moves.m1.start,result}; game.movePiece(mv); lastMove=mv; audio.playCapture();
-                sendNetworkMove(mv, NetMsgType::Move);
-            } else {
-                audio.playMiss();
-                sendNetworkMove({{-1,-1},{-1,-1}}, NetMsgType::Miss);
-            }
-            endTurn(); break;
-        }
-        // Own ghost → collapse
-        if (game.isSuperpositionSquare(sp)&&game.hasActiveSuperposition()&&game.getSuperposition().color==currentPlayer) {
-            Pos orig=game.getSuperposition().originalPos;
-            game.collapseToPosition(sp);
-            lastMove={orig,sp};
-            sendNetworkMove({orig,sp}, NetMsgType::Move);
-            endTurn(); break;
-        }
-        // Select own piece
+        // Select own piece (or start drag)
         bool sel = !game.isEmpty(sp)&&getPieceColor(game.getPieceID(sp))==currentPlayer;
         if (!sel&&game.isSuperpositionOriginal(sp)) sel=game.getSuperposition().color==currentPlayer;
         if (!sel) { audio.playMoveInvalid(); break; }
@@ -512,11 +543,15 @@ void Window::handleLeftMouseDown() {
         if (validMovePositions.empty()) { audio.playMoveInvalid(); validMovePositions.clear(); break; }
         moves.m1.start=sp; moves.m2.start=sp;
         audio.playButtonClick();
+        dragging = true;
+        dragStart = sp;
+        dragMousePos = getMouse();
         gameState=selectDest1;
         break;
     }
 
     case selectDest1: {
+        if (dragging) break; // drag release handler in pollEvents will process this
         // Re-select own piece
         bool sel = !game.isEmpty(sp)&&getPieceColor(game.getPieceID(sp))==currentPlayer;
         if (!sel&&game.isSuperpositionOriginal(sp)) sel=game.getSuperposition().color==currentPlayer;
@@ -526,12 +561,14 @@ void Window::handleLeftMouseDown() {
                 for (auto& p : game.getSuperposition().positions)
                     if (std::find(validMovePositions.begin(),validMovePositions.end(),p)==validMovePositions.end())
                         validMovePositions.push_back(p);
-            if (validMovePositions.empty()) { audio.playMoveInvalid(); validMovePositions.clear(); break; }
-            moves.m1.start=sp; moves.m2.start=sp; audio.playButtonClick(); break;
+            if (validMovePositions.empty()) { audio.playMoveInvalid(); validMovePositions.clear(); dragging=false; gameState=selectPiece; break; }
+            moves.m1.start=sp; moves.m2.start=sp; audio.playButtonClick(); dragging=true; dragStart=sp; break;
         }
         // Validate
-        if (std::find(validMovePositions.begin(),validMovePositions.end(),sp)==validMovePositions.end()) { audio.playMoveInvalid(); break; }
-        // Opponent ghost → capture attempt
+        if (std::find(validMovePositions.begin(),validMovePositions.end(),sp)==validMovePositions.end()) {
+            audio.playMoveInvalid(); break;
+        }
+        // Opponent ghost → capture attempt (collapse as part of move)
         if (game.isSuperpositionSquare(sp)&&game.hasActiveSuperposition()&&game.getSuperposition().color!=currentPlayer) {
             Pos orig=game.getSuperposition().originalPos; Pos result=game.collapseSuperposition();
             lastMove={orig,result};
@@ -542,10 +579,11 @@ void Window::handleLeftMouseDown() {
                 audio.playMiss();
                 sendNetworkMove({{-1,-1},{-1,-1}}, NetMsgType::Miss);
             }
-            validMovePositions.clear(); endTurn(); break;
+            validMovePositions.clear(); dragging=false; endTurn(); break;
         }
-        if (!game.isEmpty(sp)&&!game.isSuperpositionSquare(sp)) { audio.playMoveInvalid(); break; }
+        // Own superposition ghost — treat as valid destination
         moves.m1.end=sp;
+        dragging = false;
         if (quantumMode) { audio.playButtonClick(); gameState=selectDest2; }
         else {
             validMovePositions.clear();
@@ -563,24 +601,15 @@ void Window::handleLeftMouseDown() {
     case selectDest2: {
         if (sp.row==moves.m1.end.row&&sp.column==moves.m1.end.column) { moves.m1.end={-1,-1}; gameState=selectDest1; break; }
         if (std::find(validMovePositions.begin(),validMovePositions.end(),sp)==validMovePositions.end()) { audio.playMoveInvalid(); break; }
-        if (!game.isEmpty(sp)&&!game.isSuperpositionSquare(sp)) { audio.playMoveInvalid(); break; }
+        // Block only friendly pieces (can't land on your own piece)
+        if (!game.isEmpty(sp)&&!game.isSuperpositionSquare(sp)) {
+            PieceID targetPiece = game.getPieceID(sp);
+            if (getPieceColor(targetPiece) == currentPlayer) { audio.playMoveInvalid(); break; }
+        }
         moves.m2.end=sp;
         if (moves.m1.end==moves.m2.end) { audio.playMoveInvalid(); break; }
         validMovePositions.clear();
-        audio.playQuantumEnter();
-        std::vector<Pos> nd = {moves.m1.end, moves.m2.end};
-        if (game.isSuperpositionOriginal(moves.m1.start)&&game.hasActiveSuperposition())
-            game.addSuperpositionPositions(nd);
-        else
-            game.enterSuperposition(moves.m1.start,nd,game.getPieceID(moves.m1.start),currentPlayer);
-        if (isNetworkGame()) {
-            NetMessage qm; qm.type=NetMsgType::Quantum;
-            qm.data[0]=moves.m1.start.row; qm.data[1]=moves.m1.start.column;
-            qm.data[2]=moves.m1.end.row; qm.data[3]=moves.m1.end.column;
-            qm.data[4]=moves.m2.end.row; qm.data[5]=moves.m2.end.column;
-            net.sendMessage(qm);
-        }
-        endTurn();
+        gameState = quantumConfirm;
         break;
     }
 
@@ -669,9 +698,13 @@ void Window::resizedWindow(){ screenWidth=GetScreenWidth(); screenHeight=GetScre
 
 void Window::updateBoard() {
     int w=GetScreenWidth(), h=GetScreenHeight();
-    boardWidth=((w<h)?w:h)*0.95f;
-    boardStart={(float)(w-boardWidth)/2,(float)(h-boardWidth)/2};
-    boardEnd={boardStart.x+boardWidth,boardStart.y+boardWidth};
+    float labelMargin = 30;
+    float availW = w - labelMargin;
+    float availH = h - labelMargin;
+    float minDim = (availW < availH) ? availW : availH;
+    boardWidth = minDim * 0.92f;
+    boardStart = {labelMargin + (availW - boardWidth) / 2, (availH - boardWidth) / 2};
+    boardEnd = {boardStart.x + boardWidth, boardStart.y + boardWidth};
 }
 
 void Window::drawPiece(int p, Vector2 pos, float alpha){
@@ -703,17 +736,22 @@ void Window::loadSprites(){
 }
 
 void Window::drawCoordinateLabels() {
-    float sq = boardWidth/8;
-    int fs = std::max(10, (int)(sq/7));
+    float sq = boardWidth / 8;
+    int fs = std::max(12, (int)(sq / 6));
     const char* files = "abcdefgh";
-    const char* ranks = "87654321";
-    for (int i=0;i<8;i++) {
-        Pos vFile = squareToView({(boardFlipped?7:0), i});
-        Vector2 fp = getSquarePosition(vFile);
-        DrawText(&files[i], (int)(fp.x + sq - fs - 2), (int)(fp.y + sq - fs - 2), fs, Fade(GRAY, 0.8f));
-        Pos vRank = squareToView({i, (boardFlipped?7:0)});
-        Vector2 rp = getSquarePosition(vRank);
-        DrawText(&ranks[i], (int)(rp.x + 2), (int)(rp.y + 2), fs, Fade(GRAY, 0.8f));
+    const char* ranks = "12345678";
+
+    for (int i = 0; i < 8; i++) {
+        int logicalCol = boardFlipped ? (7 - i) : i;
+        int logicalRow = boardFlipped ? (7 - i) : i;
+
+        Vector2 filePos = {boardStart.x + i * sq + sq / 2 - MeasureText(&files[logicalCol], fs) / 2,
+                           boardEnd.y + 4};
+        DrawText(&files[logicalCol], (int)filePos.x, (int)filePos.y, fs, DARKGRAY);
+
+        Vector2 rankPos = {boardStart.x - MeasureText(&ranks[logicalRow], fs) - 6,
+                           boardStart.y + i * sq + sq / 2 - fs / 2};
+        DrawText(&ranks[logicalRow], (int)rankPos.x, (int)rankPos.y, fs, DARKGRAY);
     }
 }
 
@@ -825,6 +863,54 @@ void Window::performPromotion(PieceID chosen) {
     // Encode the chosen piece so the network peer promotes to the same type.
     sendNetworkMove(promotionMove, NetMsgType::Move, (int)chosen);
     endTurn();
+}
+
+void Window::drawCommitDialog() {
+    if (gameState != quantumConfirm) return;
+    int w = GetScreenWidth(), h = GetScreenHeight();
+    DrawRectangle(0, 0, w, h, Fade(BLACK, 0.5f));
+
+    float sq = boardWidth / 8;
+    Vector2 p1 = getSquarePosition(moves.m1.end);
+    Vector2 p2 = getSquarePosition(moves.m2.end);
+    DrawRectangleV(p1, {sq, sq}, Fade(PURPLE, 0.35f));
+    DrawRectangleV(p2, {sq, sq}, Fade(PURPLE, 0.35f));
+    DrawLineEx({p1.x+sq/2, p1.y+sq/2}, {p2.x+sq/2, p2.y+sq/2}, 3, Fade(PURPLE, 0.6f));
+
+    const char* title = "Quantum Superposition";
+    int tw = MeasureText(title, 30);
+    DrawText(title, w/2 - tw/2, h/2 - 80, 30, WHITE);
+
+    Vector2 mouse = getMouse();
+    bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+
+    Rectangle commitR = {(float)(w/2 - 120), (float)(h/2 - 20), 110, 45};
+    Rectangle cancelR = {(float)(w/2 + 10), (float)(h/2 - 20), 110, 45};
+
+    if (drawButton("Commit", commitR, mouse, clicked)) {
+        validMovePositions.clear();
+        audio.playQuantumEnter();
+        std::vector<Pos> nd = {moves.m1.end, moves.m2.end};
+        if (game.isSuperpositionOriginal(moves.m1.start) && game.hasActiveSuperposition())
+            game.addSuperpositionPositions(nd);
+        else
+            game.enterSuperposition(moves.m1.start, nd, game.getPieceID(moves.m1.start), currentPlayer);
+        if (isNetworkGame()) {
+            NetMessage qm; qm.type = NetMsgType::Quantum;
+            qm.data[0] = moves.m1.start.row; qm.data[1] = moves.m1.start.column;
+            qm.data[2] = moves.m1.end.row; qm.data[3] = moves.m1.end.column;
+            qm.data[4] = moves.m2.end.row; qm.data[5] = moves.m2.end.column;
+            net.sendMessage(qm);
+        }
+        endTurn();
+    }
+    if (drawButton("Cancel", cancelR, mouse, clicked)) {
+        validMovePositions.clear();
+        moves = {};
+        gameState = selectPiece;
+    }
+
+    DrawText("ESC to cancel", w/2 - MeasureText("ESC to cancel", 18)/2, h/2 + 50, 18, GRAY);
 }
 
 std::string Window::moveToSAN(const Move& m, PieceID movedType, bool capture, bool check, bool mate) {

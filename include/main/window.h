@@ -81,6 +81,11 @@ private:
     Pos promotionSquare = {-1, -1};
     Move promotionMove = {{-1,-1}, {-1,-1}};
 
+    // drag-and-drop state
+    bool dragging = false;
+    Pos dragStart = {-1, -1};
+    Vector2 dragMousePos = {0, 0};
+
     // move history & captured pieces
     std::vector<MoveRecord> moveHistory;
     std::vector<PieceID> capturedByWhite;
@@ -112,6 +117,7 @@ private:
     void drawCapturedPiecesPanel();
     void drawDebugOverlay();
     void drawPromotionDialog();
+    void drawCommitDialog();
     void startGame();
     void restartGame();
     void checkGameEnd();
