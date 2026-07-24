@@ -531,6 +531,10 @@ void Window::handleLeftMouseDown() {
     switch (gameState) {
 
     case selectPiece: {
+        // If clicking on own superposition ghost, redirect to original position
+        if (game.isSuperpositionSquare(sp) && game.hasActiveSuperposition() && game.getSuperposition().color == currentPlayer) {
+            sp = game.getSuperposition().originalPos;
+        }
         // Select own piece (or start drag)
         bool sel = !game.isEmpty(sp)&&getPieceColor(game.getPieceID(sp))==currentPlayer;
         if (!sel&&game.isSuperpositionOriginal(sp)) sel=game.getSuperposition().color==currentPlayer;
@@ -552,6 +556,10 @@ void Window::handleLeftMouseDown() {
 
     case selectDest1: {
         if (dragging) break; // drag release handler in pollEvents will process this
+        // If clicking on own superposition ghost, redirect to original position
+        if (game.isSuperpositionSquare(sp) && game.hasActiveSuperposition() && game.getSuperposition().color == currentPlayer) {
+            sp = game.getSuperposition().originalPos;
+        }
         // Re-select own piece
         bool sel = !game.isEmpty(sp)&&getPieceColor(game.getPieceID(sp))==currentPlayer;
         if (!sel&&game.isSuperpositionOriginal(sp)) sel=game.getSuperposition().color==currentPlayer;
