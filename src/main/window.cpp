@@ -40,6 +40,36 @@ static Rectangle titleButtonRect(int index, int w, int h) {
             (float)bw, (float)bh};
 }
 
+// --- Setup-screen layout ---
+// Every clickable/editable region on the setup screen is a named rect
+// function here, used identically by renderSetupScreen(), handleSetupClick(),
+// and handleSetupKeyInput() — so the drawn layout and the click targets can
+// never drift apart (that mismatch is what caused the label/input overlap
+// bug in the network setup screen).
+static Rectangle setupNameFieldRect(int w, int h) {
+    return {(float)(w/2 - 150), (float)(h/2 - 168), 300, 42};
+}
+// Local/hot-seat mode's second name field (Black); reused as the layout slot
+// for whatever the network modes need there (see below).
+static Rectangle setupSecondFieldRect(int w, int h) {
+    return {(float)(w/2 - 150), (float)(h/2 - 90), 300, 42};
+}
+// Host mode: read-only display of this machine's address, with a Copy
+// button beside it — narrower than a normal field to leave room.
+static Rectangle setupIPDisplayRect(int w, int h) {
+    return {(float)(w/2 - 166), (float)(h/2 - 90), 240, 42};
+}
+static Rectangle setupCopyButtonRect(int w, int h) {
+    Rectangle f = setupIPDisplayRect(w, h);
+    return {f.x + f.width + 12, f.y, 80, f.height};
+}
+static Rectangle setupPrimaryButtonRect(int w, int h) {
+    return {(float)(w/2 - 110), (float)(h/2 + 130), 220, 46};
+}
+static Rectangle setupBackButtonRect(int w, int h) {
+    return {(float)(w/2 - 110), (float)(h - 90), 220, 50};
+}
+
 // One hue per simultaneous quantum piece so unrelated quantum pieces' ghosts
 // are visually distinguishable (docs/QUANTUM_SPEC.md §6). Cycled by id.
 static Color quantumHue(QuantumPieceId id) {
@@ -124,47 +154,73 @@ void Window::renderTitleScreen() {
     DrawText("ESC to quit", w/2-MeasureText("ESC to quit",16)/2, h-20, 16, GRAY);
 }
 
+// Draws a labeled text-entry field: the label above the box (never beside
+// it — that's what caused the overlap bug), the box itself, and either the
+// typed value or a greyed-out placeholder when empty and unfocused.
+static void drawSetupField(Rectangle r, const char* label, const std::string& value,
+                            const char* placeholder, bool focused) {
+    DrawText(label, (int)r.x, (int)r.y - 22, 18, DARKGRAY);
+    DrawRectangleRec(r, focused ? LIGHTGRAY : WHITE);
+    DrawRectangleLines((int)r.x, (int)r.y, (int)r.width, (int)r.height, DARKGRAY);
+    if (value.empty() && !focused && placeholder) {
+        DrawText(placeholder, (int)r.x + 8, (int)(r.y + r.height/2 - 10), 20, GRAY);
+    } else {
+        DrawText(value.c_str(), (int)r.x + 8, (int)(r.y + r.height/2 - 10), 20, BLACK);
+    }
+}
+
 void Window::renderSetupScreen() {
     int w=GetScreenWidth(), h=GetScreenHeight();
     Vector2 mouse = getMouse();
+    bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     const char* title = (gameMode==MODE_NETWORK_HOST||gameMode==MODE_NETWORK_CLIENT)?"Network Setup":"Player Setup";
     DrawText(title, w/2-MeasureText(title,50)/2, h/4-40, 50, DARKGRAY);
 
     if (gameMode==MODE_NETWORK_CLIENT) {
-        DrawText("Host IP:", w/2-200, h/2-40,24,DARKGRAY);
-        DrawText("Your Name:", w/2-200, h/2+20,24,DARKGRAY);
-        DrawRectangle(w/2-84,h/2-46,208,38,ipInputActive==0?LIGHTGRAY:WHITE);
-        DrawRectangleLines(w/2-84,h/2-46,208,38,DARKGRAY);
-        DrawText(ipInput.c_str(), w/2-80, h/2-40,22,BLACK);
-        DrawRectangle(w/2-84,h/2+14,208,38,ipInputActive==1?LIGHTGRAY:WHITE);
-        DrawRectangleLines(w/2-84,h/2+14,208,38,DARKGRAY);
-        DrawText(playerNameWhite.c_str(), w/2-80, h/2+20,22,BLACK);
-        Rectangle jb={(float)(w/2-100),(float)(h/2+80),200,40};
-        drawButton("Connect", jb, mouse, false);
-        if (!networkStatus.empty()) DrawText(networkStatus.c_str(),w/2-MeasureText(networkStatus.c_str(),18)/2,h/2+140,18,RED);
+        drawSetupField(setupNameFieldRect(w,h), "Your name:", playerNameWhite, "Player", nameInputActive==0);
+        drawSetupField(setupSecondFieldRect(w,h), "Host's address (ask them for it):",
+                        ipInput, "e.g. 192.168.1.42:5555", ipInputActive==0);
+
+        Rectangle jb = setupPrimaryButtonRect(w,h);
+        drawButton(net.isConnected()?"Connecting...":"Connect", jb, mouse, clicked);
+        if (!networkStatus.empty())
+            DrawText(networkStatus.c_str(), w/2-MeasureText(networkStatus.c_str(),18)/2, (int)(jb.y+jb.height+16), 18, RED);
     } else if (gameMode==MODE_NETWORK_HOST) {
-        DrawText("Your Name (White):", w/2-200, h/2-10,24,DARKGRAY);
-        DrawRectangle(w/2-84,h/2-14,208,38,LIGHTGRAY);
-        DrawRectangleLines(w/2-84,h/2-14,208,38,DARKGRAY);
-        DrawText(playerNameWhite.c_str(), w/2-80, h/2+2,22,BLACK);
-        if (!networkStatus.empty()) DrawText(networkStatus.c_str(),w/2-MeasureText(networkStatus.c_str(),18)/2,h/2+60,18,RED);
+        drawSetupField(setupNameFieldRect(w,h), "Your name (White):", playerNameWhite, "Player", nameInputActive==0);
+
+        DrawText("Share this address with your friend:", w/2 - MeasureText("Share this address with your friend:",18)/2,
+                  (int)setupIPDisplayRect(w,h).y - 22, 18, DARKGRAY);
+        std::string addr = hostLocalIP.empty() ? "(unknown — try your Wi-Fi settings)" : hostLocalIP + ":5555";
+        Rectangle ipR = setupIPDisplayRect(w,h);
+        DrawRectangleRec(ipR, Fade(PURPLE, 0.12f));
+        DrawRectangleLines((int)ipR.x, (int)ipR.y, (int)ipR.width, (int)ipR.height, PURPLE);
+        int fs = (int)ipR.height/2 + 6;
+        DrawText(addr.c_str(), (int)(ipR.x + ipR.width/2 - MeasureText(addr.c_str(), fs)/2),
+                  (int)(ipR.y + ipR.height/2 - fs/2), fs, DARKGRAY);
+        // Click handling (copying to clipboard) lives in handleSetupClick();
+        // this call is only for the button's hover/press visual feedback.
+        drawButton("Copy", setupCopyButtonRect(w,h), mouse, clicked);
+
+        std::string status = net.isConnected()
+            ? "Player connected! Click Start or press Enter."
+            : "Waiting for a player to join" + std::string((((int)GetTime())%3)+1, '.');
+        Color statusColor = net.isConnected() ? GREEN : GRAY;
+        DrawText(status.c_str(), w/2-MeasureText(status.c_str(),18)/2, h/2+40, 18, statusColor);
+
+        Rectangle sb = setupPrimaryButtonRect(w,h);
+        drawButton(net.isConnected()?"Start Game":"Waiting...", sb, mouse, net.isConnected()&&clicked);
+        if (!networkStatus.empty())
+            DrawText(networkStatus.c_str(), w/2-MeasureText(networkStatus.c_str(),18)/2, (int)(sb.y+sb.height+16), 18, RED);
     } else {
-        DrawText("White:", w/2-200, h/2-40,24,DARKGRAY);
-        DrawText("Black:", w/2-200, h/2+20,24,DARKGRAY);
-        DrawRectangle(w/2-80,h/2-42,200,30,nameInputActive==0?LIGHTGRAY:WHITE);
-        DrawRectangle(w/2-80,h/2+18,200,30,nameInputActive==1?LIGHTGRAY:WHITE);
-        DrawRectangleLines(w/2-80,h/2-42,200,30,DARKGRAY);
-        DrawRectangleLines(w/2-80,h/2+18,200,30,DARKGRAY);
-        DrawText(playerNameWhite.c_str(), w/2-76, h/2-38,22,BLACK);
-        DrawText(playerNameBlack.c_str(), w/2-76, h/2+22,22,BLACK);
-        Rectangle sb={(float)(w/2-100),(float)(h/2+80),200,40};
-        drawButton("Start Game", sb, mouse, false);
-        DrawText("Click name, then type", w/2-120, h/2+140,16,GRAY);
+        drawSetupField(setupNameFieldRect(w,h), "White:", playerNameWhite, "White", nameInputActive==0);
+        drawSetupField(setupSecondFieldRect(w,h), "Black:", playerNameBlack, "Black", nameInputActive==1);
+        Rectangle sb = setupPrimaryButtonRect(w,h);
+        drawButton("Start Game", sb, mouse, clicked);
+        const char* hint = "Click a name field, then type";
+        DrawText(hint, w/2-MeasureText(hint,16)/2, (int)(sb.y+sb.height+16), 16, GRAY);
     }
-    Rectangle bb={(float)(w/2-110),(float)(h-90),220,50};
-    drawButton("Back", bb, mouse, false);
+    drawButton("Back", setupBackButtonRect(w,h), mouse, clicked);
     DrawText("ESC=Back  ENTER=Start", w/2-MeasureText("ESC=Back  ENTER=Start",18)/2, h-25,18,GRAY);
-    if (!networkStatus.empty()) DrawText(networkStatus.c_str(),w/2-MeasureText(networkStatus.c_str(),18)/2,h-120,18,RED);
 }
 
 void Window::renderGame() {
@@ -246,20 +302,42 @@ void Window::handleTitleClick() {
             case 0: gameMode = MODE_LOCAL;          currentScreen = SCREEN_SETUP; return;
             case 1: gameMode = MODE_HOTSEAT;        currentScreen = SCREEN_SETUP; return;
             case 2: gameMode = MODE_NETWORK_HOST;
-                    if (net.startHost()) networkStatus.clear();
+                    if (net.startHost()) { networkStatus.clear(); hostLocalIP = net.getLocalIP(); }
+                    else networkStatus = "Couldn't start hosting (port 5555 busy?)";
                     currentScreen = SCREEN_SETUP; return;
             case 3: gameMode = MODE_NETWORK_CLIENT; currentScreen = SCREEN_SETUP; return;
         }
     }
 }
 
+bool Window::tryConnectFromInput() {
+    std::string host = ipInput;
+    int port = 5555;
+    size_t colon = host.find(':');
+    if (colon != std::string::npos) {
+        std::string portStr = host.substr(colon + 1);
+        host = host.substr(0, colon);
+        if (!portStr.empty()) {
+            try { port = std::stoi(portStr); } catch (...) { /* keep default */ }
+        }
+    }
+    if (host.empty()) { networkStatus = "Enter the host's address first"; return false; }
+    if (net.connectToHost(host.c_str(), port)) {
+        networkStatus.clear();
+        playerNameBlack = playerNameWhite;
+        playerNameWhite = "Host";
+        startGame();
+        return true;
+    }
+    networkStatus = "Couldn't connect — check the address and that they're hosting";
+    return false;
+}
+
 void Window::handleSetupClick() {
     Vector2 m = getMouse();
     int w=GetScreenWidth(), h=GetScreenHeight();
 
-    // BACK button is common to all setup modes.
-    Rectangle bb={(float)(w/2-110),(float)(h-90),220,50};
-    if (isInside(m, bb)) {
+    if (isInside(m, setupBackButtonRect(w,h))) {
         net.disconnect();
         networkStatus.clear();
         currentScreen = SCREEN_TITLE;
@@ -268,35 +346,29 @@ void Window::handleSetupClick() {
     }
 
     if (gameMode==MODE_NETWORK_CLIENT) {
-        if (isInside(m,{(float)(w/2-84),(float)(h/2-46),208,38})) { ipInputActive=0; nameInputActive=-1; return; }
-        if (isInside(m,{(float)(w/2-84),(float)(h/2+14),208,38})) { ipInputActive=1; nameInputActive=-1; return; }
-        if (isInside(m,{(float)(w/2-100),(float)(h/2+80),200,40})) {
-            if (net.connectToHost(ipInput.c_str())) {
-                networkStatus.clear();
-                playerNameBlack=playerNameWhite; playerNameWhite="Host";
-                startGame();
-            } else networkStatus="Failed to connect";
+        if (isInside(m, setupNameFieldRect(w,h))) { nameInputActive=0; ipInputActive=-1; return; }
+        if (isInside(m, setupSecondFieldRect(w,h))) { ipInputActive=0; nameInputActive=-1; return; }
+        if (isInside(m, setupPrimaryButtonRect(w,h))) { audio.playButtonClick(); tryConnectFromInput(); return; }
+    } else if (gameMode==MODE_NETWORK_HOST) {
+        if (isInside(m, setupNameFieldRect(w,h))) { nameInputActive=0; ipInputActive=-1; return; }
+        if (isInside(m, setupCopyButtonRect(w,h))) {
+            if (!hostLocalIP.empty()) { SetClipboardText((hostLocalIP + ":5555").c_str()); audio.playButtonClick(); }
             return;
         }
-    } else if (gameMode==MODE_NETWORK_HOST) {
-        if (isInside(m,{(float)(w/2-84),(float)(h/2-14),208,38})) { nameInputActive=0; ipInputActive=-1; return; }
-        if (net.isConnected()) { startGame(); return; }
+        if (isInside(m, setupPrimaryButtonRect(w,h)) && net.isConnected()) { audio.playButtonClick(); startGame(); return; }
     } else {
-        if (isInside(m,{(float)(w/2-80),(float)(h/2-42),200,30})) { nameInputActive=0; ipInputActive=-1; return; }
-        if (isInside(m,{(float)(w/2-80),(float)(h/2+18),200,30})) { nameInputActive=1; ipInputActive=-1; return; }
-        Rectangle sb={(float)(w/2-100),(float)(h/2+80),200,40};
-        if (isInside(m, sb)) { startGame(); return; }
+        if (isInside(m, setupNameFieldRect(w,h))) { nameInputActive=0; ipInputActive=-1; return; }
+        if (isInside(m, setupSecondFieldRect(w,h))) { nameInputActive=1; ipInputActive=-1; return; }
+        if (isInside(m, setupPrimaryButtonRect(w,h))) { audio.playButtonClick(); startGame(); return; }
     }
 }
 
 void Window::handleSetupKeyInput() {
     auto f = [](std::string& s, int mx){ int k; while((k=GetCharPressed())>0) if(k>=32&&k<=126&&(int)s.size()<mx) s.push_back((char)k); if(IsKeyPressed(KEY_BACKSPACE)&&!s.empty()) s.pop_back(); };
     if (gameMode==MODE_NETWORK_CLIENT) {
-        if(ipInputActive==0) f(ipInput,20);
-        else if(ipInputActive==1) f(playerNameWhite,16);
-        if(IsKeyPressed(KEY_ENTER)&&net.connectToHost(ipInput.c_str())) {
-            networkStatus.clear(); playerNameBlack=playerNameWhite; playerNameWhite="Host"; startGame();
-        } else if(IsKeyPressed(KEY_ENTER)) networkStatus="Failed to connect";
+        if(nameInputActive==0) f(playerNameWhite,16);
+        else if(ipInputActive==0) f(ipInput,32);
+        if(IsKeyPressed(KEY_ENTER)) tryConnectFromInput();
     } else if (gameMode==MODE_NETWORK_HOST) {
         if(nameInputActive==0) f(playerNameWhite,16);
         if(IsKeyPressed(KEY_ENTER)&&net.isConnected()) startGame();
@@ -568,11 +640,22 @@ void Window::pollEvents() {
     if (currentScreen==SCREEN_TITLE) {
         if (IsKeyPressed(KEY_L)) { gameMode=MODE_LOCAL; currentScreen=SCREEN_SETUP; audio.playButtonClick(); }
         else if (IsKeyPressed(KEY_H)) { gameMode=MODE_HOTSEAT; currentScreen=SCREEN_SETUP; audio.playButtonClick(); }
-        else if (IsKeyPressed(KEY_O)) { gameMode=MODE_NETWORK_HOST; if (net.startHost()) networkStatus.clear(); currentScreen=SCREEN_SETUP; audio.playButtonClick(); }
+        else if (IsKeyPressed(KEY_O)) {
+            gameMode=MODE_NETWORK_HOST;
+            if (net.startHost()) { networkStatus.clear(); hostLocalIP = net.getLocalIP(); }
+            else networkStatus = "Couldn't start hosting (port 5555 busy?)";
+            currentScreen=SCREEN_SETUP; audio.playButtonClick();
+        }
         else if (IsKeyPressed(KEY_J)) { gameMode=MODE_NETWORK_CLIENT; currentScreen=SCREEN_SETUP; audio.playButtonClick(); }
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) handleTitleClick();
         if (net.getRole()==NetworkRole::Host&&net.isConnected()&&gameMode==MODE_NETWORK_HOST) currentScreen=SCREEN_SETUP;
     } else if (currentScreen==SCREEN_SETUP) {
+        // A host's incoming connection is only ever accepted as a side
+        // effect of receiveMessage() — without polling it here, a host
+        // sitting on this screen would never notice a friend connecting
+        // and "Waiting for a player..." would never change, no matter how
+        // long anyone waited.
+        if (gameMode==MODE_NETWORK_HOST && !net.isConnected()) net.receiveMessage();
         handleSetupKeyInput();
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) handleSetupClick();
     } else if (currentScreen==SCREEN_PLAYING) {

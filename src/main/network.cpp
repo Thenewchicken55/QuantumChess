@@ -145,6 +145,38 @@ bool NetworkManager::isConnected() const {
     return clientSocket >= 0;
 }
 
+std::string NetworkManager::getLocalIP() const {
+    // Classic portable trick: a UDP "connect" never actually sends a packet
+    // (UDP is connectionless) — it just asks the OS to pick the local
+    // address/route it *would* use to reach that destination, which
+    // getsockname() then reports. 8.8.8.8 is just a stable, always-routable
+    // address for this purpose; nothing is sent to it.
+    int sock = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
+    if (sock < 0) return "";
+
+    sockaddr_in target{};
+    target.sin_family = AF_INET;
+    target.sin_port = htons(53);
+    inet_pton(AF_INET, "8.8.8.8", &target.sin_addr);
+
+    if (connect(sock, reinterpret_cast<sockaddr*>(&target), sizeof(target)) < 0) {
+        closeSocket(sock);
+        return "";
+    }
+
+    sockaddr_in local{};
+    socklen_t len = sizeof(local);
+    if (getsockname(sock, reinterpret_cast<sockaddr*>(&local), &len) < 0) {
+        closeSocket(sock);
+        return "";
+    }
+
+    char buf[INET_ADDRSTRLEN] = {0};
+    const char* ok = inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf));
+    closeSocket(sock);
+    return ok ? std::string(buf) : std::string();
+}
+
 bool NetworkManager::sendMessage(const NetMessage& msg) {
     int fd = clientSocket;
     if (fd < 0) return false;

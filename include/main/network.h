@@ -76,6 +76,12 @@ public:
 
     bool sendMessage(const NetMessage& msg);
     NetMessage receiveMessage();
+
+    // Best-effort local LAN-facing IPv4 address (e.g. "192.168.1.42"), for
+    // display so a host can tell a friend what to connect to. Empty string
+    // if it couldn't be determined. Doesn't require startHost()/connectToHost()
+    // to have been called first.
+    std::string getLocalIP() const;
 };
 
 #endif

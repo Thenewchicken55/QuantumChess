@@ -71,7 +71,11 @@ private:
     NetworkManager net;
     bool waitingForOpponent = false;
     std::string networkStatus;
-    std::string ipInput = "127.0.0.1";
+    std::string ipInput;
+    // This machine's LAN-facing address, shown to the host so they have
+    // something to actually tell a friend to connect to. Populated right
+    // after NetworkManager::startHost() succeeds.
+    std::string hostLocalIP;
 
     AudioManager audio;
     std::mt19937 rng;
@@ -130,6 +134,10 @@ private:
     void handleTitleClick();
     void handleSetupClick();
     void handleSetupKeyInput();
+    // Attempts to connect using whatever the player typed into the IP field,
+    // accepting either "host" (default port 5555) or "host:port" — people
+    // commonly copy/paste both together. Updates networkStatus on failure.
+    bool tryConnectFromInput();
     void handleLeftMouseDown();
     void processNetworkMessages();
     void resizedWindow();
