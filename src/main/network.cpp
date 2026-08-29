@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <thread>
+#include <sstream>
 
 NetworkManager::~NetworkManager() {
     disconnect();
@@ -18,6 +19,21 @@ NetworkManager::~NetworkManager() {
 static int setNonBlocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+// Splits a line on '|' into tokens (no empty-token collapsing needed — every
+// field in this protocol is always non-empty).
+static std::vector<std::string> splitPipe(const std::string& line) {
+    std::vector<std::string> tokens;
+    std::stringstream ss(line);
+    std::string tok;
+    while (std::getline(ss, tok, '|')) tokens.push_back(tok);
+    return tokens;
+}
+
+static int toInt(const std::vector<std::string>& t, size_t i, int fallback = -1) {
+    if (i >= t.size()) return fallback;
+    return atoi(t[i].c_str());
 }
 
 bool NetworkManager::startHost(int port) {
@@ -101,40 +117,59 @@ bool NetworkManager::sendMessage(const NetMessage& msg) {
     int fd = clientSocket;
     if (fd < 0) return false;
 
-    char buf[256];
-    int n = 0;
-
+    std::string line;
     switch (msg.type) {
     case NetMsgType::Move:
         // data[4] is the promotion piece type (-1 if not a promotion).
-        n = snprintf(buf, sizeof(buf), "MOVE|%d|%d|%d|%d|%d\n",
-                     msg.data[0], msg.data[1], msg.data[2], msg.data[3], msg.data[4]);
+        line = "MOVE|" + std::to_string(msg.data[0]) + "|" + std::to_string(msg.data[1]) + "|" +
+               std::to_string(msg.data[2]) + "|" + std::to_string(msg.data[3]) + "|" +
+               std::to_string(msg.data[4]);
         break;
-    case NetMsgType::Quantum:
-        n = snprintf(buf, sizeof(buf), "QUANTUM|%d|%d|%d|%d|%d|%d\n",
-                     msg.data[0], msg.data[1], msg.data[2],
-                     msg.data[3], msg.data[4], msg.data[5]);
+    case NetMsgType::Split: {
+        line = "SPLIT|" + std::to_string(msg.qid) + "|" + std::to_string(msg.data[0]) + "|" +
+               std::to_string(msg.data[1]) + "|" + std::to_string(msg.destinations.size());
+        for (auto& d : msg.destinations)
+            line += "|" + std::to_string(d.row) + "|" + std::to_string(d.column);
+        break;
+    }
+    case NetMsgType::Resplit: {
+        line = "RESPLIT|" + std::to_string(msg.qid) + "|" + std::to_string(msg.data[0]) + "|" +
+               std::to_string(msg.data[1]) + "|" + std::to_string(msg.destinations.size());
+        for (auto& d : msg.destinations)
+            line += "|" + std::to_string(d.row) + "|" + std::to_string(d.column);
+        break;
+    }
+    case NetMsgType::BranchMove:
+        line = "BMOVE|" + std::to_string(msg.qid) + "|" + std::to_string(msg.data[0]) + "|" +
+               std::to_string(msg.data[1]) + "|" + std::to_string(msg.data[2]) + "|" +
+               std::to_string(msg.data[3]);
         break;
     case NetMsgType::Collapse:
-        n = snprintf(buf, sizeof(buf), "COLLAPSE|%d|%d\n",
-                     msg.data[0], msg.data[1]);
+        line = "COLLAPSE|" + std::to_string(msg.qid) + "|" + std::to_string(msg.data[0]) + "|" +
+               std::to_string(msg.data[1]) + "|" + std::to_string(msg.data[2]) + "|" +
+               std::to_string(msg.data[3]);
+        break;
+    case NetMsgType::CheckResolve:
+        line = "CHECKRESOLVE|" + std::to_string(msg.qid) + "|" + std::to_string(msg.data[0]) + "|" +
+               std::to_string(msg.data[1]) + "|" + std::to_string(msg.data[2]);
         break;
     case NetMsgType::Miss:
-        n = snprintf(buf, sizeof(buf), "MISS\n");
+        line = "MISS|" + std::to_string(msg.data[0]) + "|" + std::to_string(msg.data[1]) + "|" +
+               std::to_string(msg.data[2]) + "|" + std::to_string(msg.data[3]);
         break;
     case NetMsgType::Chat:
-        n = snprintf(buf, sizeof(buf), "CHAT|%s\n", msg.text.c_str());
+        line = "CHAT|" + msg.text;
         break;
     case NetMsgType::Disconnect:
-        n = snprintf(buf, sizeof(buf), "DISCONNECT\n");
+        line = "DISCONNECT";
         break;
     default:
         return false;
     }
+    line += "\n";
 
-    if (n <= 0) return false;
-    ssize_t sent = send(fd, buf, static_cast<size_t>(n), 0);
-    return sent == n;
+    ssize_t sent = send(fd, line.c_str(), line.size(), 0);
+    return sent == static_cast<ssize_t>(line.size());
 }
 
 NetMessage NetworkManager::receiveMessage() {
@@ -172,23 +207,56 @@ NetMessage NetworkManager::receiveMessage() {
     memmove(partialBuf.data(), newline + 1, static_cast<size_t>(remaining));
     partialLen = remaining;
 
-    if (line.compare(0, 5, "MOVE|") == 0) {
+    std::vector<std::string> t = splitPipe(line);
+    if (t.empty()) return msg;
+    const std::string& tag = t[0];
+
+    if (tag == "MOVE") {
         msg.type = NetMsgType::Move;
-        msg.data[4] = -1; // default: no promotion
-        // The 5th field is optional for backward compatibility.
-        sscanf(line.c_str(), "MOVE|%d|%d|%d|%d|%d",
-               &msg.data[0], &msg.data[1], &msg.data[2], &msg.data[3], &msg.data[4]);
-    } else if (line.compare(0, 8, "QUANTUM|") == 0) {
-        msg.type = NetMsgType::Quantum;
-        sscanf(line.c_str(), "QUANTUM|%d|%d|%d|%d|%d|%d",
-               &msg.data[0], &msg.data[1], &msg.data[2],
-               &msg.data[3], &msg.data[4], &msg.data[5]);
-    } else if (line.compare(0, 9, "COLLAPSE|") == 0) {
+        msg.data[0] = toInt(t, 1); msg.data[1] = toInt(t, 2);
+        msg.data[2] = toInt(t, 3); msg.data[3] = toInt(t, 4);
+        msg.data[4] = toInt(t, 5, -1); // optional promotion field, backward compatible
+    } else if (tag == "SPLIT") {
+        msg.type = NetMsgType::Split;
+        msg.qid = toInt(t, 1);
+        msg.data[0] = toInt(t, 2); msg.data[1] = toInt(t, 3);
+        int count = toInt(t, 4, 0);
+        for (int i = 0; i < count; ++i) {
+            int r = toInt(t, 5 + 2 * static_cast<size_t>(i));
+            int c = toInt(t, 6 + 2 * static_cast<size_t>(i));
+            msg.destinations.push_back({r, c});
+        }
+    } else if (tag == "RESPLIT") {
+        msg.type = NetMsgType::Resplit;
+        msg.qid = toInt(t, 1);
+        msg.data[0] = toInt(t, 2); msg.data[1] = toInt(t, 3);
+        int count = toInt(t, 4, 0);
+        for (int i = 0; i < count; ++i) {
+            int r = toInt(t, 5 + 2 * static_cast<size_t>(i));
+            int c = toInt(t, 6 + 2 * static_cast<size_t>(i));
+            msg.destinations.push_back({r, c});
+        }
+    } else if (tag == "BMOVE") {
+        msg.type = NetMsgType::BranchMove;
+        msg.qid = toInt(t, 1);
+        msg.data[0] = toInt(t, 2); msg.data[1] = toInt(t, 3);
+        msg.data[2] = toInt(t, 4); msg.data[3] = toInt(t, 5);
+    } else if (tag == "COLLAPSE") {
         msg.type = NetMsgType::Collapse;
-        sscanf(line.c_str(), "COLLAPSE|%d|%d", &msg.data[0], &msg.data[1]);
-    } else if (line == "MISS") {
+        msg.qid = toInt(t, 1);
+        msg.data[0] = toInt(t, 2); msg.data[1] = toInt(t, 3);
+        msg.data[2] = toInt(t, 4, -1);
+        msg.data[3] = toInt(t, 5, 0);
+    } else if (tag == "CHECKRESOLVE") {
+        msg.type = NetMsgType::CheckResolve;
+        msg.qid = toInt(t, 1);
+        msg.data[0] = toInt(t, 2); msg.data[1] = toInt(t, 3);
+        msg.data[2] = toInt(t, 4, -1);
+    } else if (tag == "MISS") {
         msg.type = NetMsgType::Miss;
-    } else if (line == "DISCONNECT") {
+        msg.data[0] = toInt(t, 1); msg.data[1] = toInt(t, 2);
+        msg.data[2] = toInt(t, 3); msg.data[3] = toInt(t, 4);
+    } else if (tag == "DISCONNECT") {
         msg.type = NetMsgType::Disconnect;
     }
 

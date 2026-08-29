@@ -307,3 +307,9 @@ All Phase A–F items except the `enum class` refactor (deferred, see 2.1).
 - Animations, particle effects, screen shake (plan.md Phase 5).
 - AI opponent, save/load (PGN/FEN), reconnection.
 - raygui-based settings menu (volume slider, theme picker).
+- **Quantum mechanic redesign — see `docs/QUANTUM_SPEC.md`.** The current
+  single-slot, player-chosen-collapse superposition model (§1 above still
+  describes bugs in it) is being replaced with a multi-piece, recursively
+  splittable, always-randomly-collapsing model. That document is now the
+  source of truth for anything superposition-related; treat this file's
+  superposition items as historical once Phase Q1 there lands.

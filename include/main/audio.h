@@ -24,7 +24,11 @@ public:
 
     void playMove();
     void playCapture();
+    // First-ever split of a piece.
     void playQuantumEnter();
+    // Re-splitting an existing branch — same asset, pitched up so it reads
+    // as "this branch split again" rather than "a new piece went quantum".
+    void playQuantumResplit();
     void playQuantumCollapse();
     void playCheck();
     void playCheckmate();

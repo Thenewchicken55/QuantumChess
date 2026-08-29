@@ -18,6 +18,10 @@ void Piece::setPosition(Pos newPos) {
     hasMoved = true;
 }
 
+void Piece::seekTo(Pos newPos) {
+    pos = newPos;
+}
+
 bool Piece::getHasMoved() const {
     return hasMoved;
 }

@@ -1,10 +1,12 @@
 #ifndef NETWORK_H
 #define NETWORK_H
 
+#include "types.h"
 #include <string>
 #include <functional>
 #include <thread>
 #include <array>
+#include <vector>
 
 enum class NetworkRole {
     None,
@@ -14,17 +16,35 @@ enum class NetworkRole {
 
 enum class NetMsgType {
     None,
-    Move,
-    Quantum,
-    Collapse,
-    Miss,
+    Move,       // classical move: data[0..3]=sr,sc,er,ec  data[4]=promoteTo(-1 if none)
+    Split,      // first split of a classical piece into a quantum piece:
+                // qid=new id, data[0..1]=originR,originC, destinations=branch squares
+    Resplit,    // split one existing branch further:
+                // qid, data[0..1]=branchR,branchC, destinations=new branch squares
+    BranchMove, // move one branch without splitting:
+                // qid, data[0..1]=branchR,branchC, data[2..3]=destR,destC
+    Collapse,   // authoritative resolved square for a quantum piece, as part
+                // of a turn-ending action (a branch's own capture/promotion,
+                // or a capture attempt on a branch — hit or miss):
+                // qid, data[0..1]=resultR,resultC, data[2]=promoteTo(-1 if none),
+                // data[3]=1 if this resolves a failed capture attempt on our
+                // OWN branch (play a miss cue, not a move/capture cue) else 0
+    CheckResolve, // authoritative resolved square for a quantum piece that
+                  // was an ambiguous threat to the now-current player's king
+                  // (see Window::maybeResolveCheckAmbiguity) — does NOT end a
+                  // turn; the turn already changed via an earlier message.
+                  // qid, data[0..1]=resultR,resultC, data[2]=promoteTo(-1 if none)
+    Miss,       // unused by the current flow (kept for wire compatibility);
+                // a capture-attempt miss is now folded into Collapse above.
     Chat,
     Disconnect
 };
 
 struct NetMessage {
     NetMsgType type = NetMsgType::None;
+    QuantumPieceId qid = kInvalidQuantumId;
     int data[6] = {-1, -1, -1, -1, -1, -1};
+    std::vector<Pos> destinations; // variable-length branch list (Split/Resplit)
     std::string text;
 };
 

@@ -43,6 +43,13 @@ public:
 
     void setPosition(Pos newPos);
 
+    // Repositions the piece without marking it as having moved and without
+    // any rules meaning — used internally by Board to evaluate "what would
+    // this piece's moves/attacks be from this square" for a quantum branch
+    // that isn't really where the physical Piece object sits. Never call this
+    // from anywhere but Board's branch-move machinery.
+    void seekTo(Pos newPos);
+
     bool getHasMoved() const;
 };
 

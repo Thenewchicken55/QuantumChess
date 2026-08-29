@@ -14,6 +14,7 @@
 #include "knight.h"
 #include "queen.h"
 #include "king.h"
+#include <algorithm>
 #include <optional>
 #include <functional>
 #include <stdexcept>
@@ -27,29 +28,17 @@ Board::Board(){
     resetBoard();
 }
 
-// Returns a list of pieces on the Board. Stores position and type of each piece
+// Returns a list of classical pieces on the Board. Quantum pieces are never
+// stored in pieces[][] (see board.h), so this list never needs to skip
+// anything superposition-related — see getQuantumPieces() for those.
 std::vector<std::pair<Pos, PieceID>> Board::getPieces() {
     std::vector<std::pair<Pos, PieceID>> pieceList;
     for (int i = 0; i < 8; ++i){
         for (int j = 0; j < 8; ++j){
             if (pieces[i][j] != nullptr){
-                // Skip superposition original position (rendered separately as ghost)
-                if (superposition.active &&
-                    i == superposition.originalPos.row &&
-                    j == superposition.originalPos.column)
-                    continue;
                 pieceList.push_back(std::make_pair<Pos, PieceID>(pieces[i][j].get()->getPosition(), pieces[i][j].get()->getType()));
             }
         }
-    }
-    return pieceList;
-}
-
-std::vector<std::pair<Pos, PieceID>> Board::getAllVisiblePieces() {
-    std::vector<std::pair<Pos, PieceID>> pieceList = getPieces();
-    if (superposition.active) {
-        for (auto& p : superposition.positions)
-            pieceList.push_back({p, superposition.pieceType});
     }
     return pieceList;
 }
@@ -63,7 +52,10 @@ std::unique_ptr<Piece>& Board::getPiece(Pos pos) {
 
 void Board::resetBoard(){
     enPassantTarget = {-1, -1};
-    superposition.active = false;
+    quantumPieces.clear();
+    quantumPhysical.clear();
+    nextQuantumId = 1;
+    suppressQuantumId = kInvalidQuantumId;
     for (int i = 0; i < 8; ++i){
         for (int j = 0; j < 8; ++j){
             SquareColor color = (i == 7 || i == 6) ? Black : White;
@@ -170,37 +162,24 @@ void Board::movePiece(Move move, PieceID promoteTo) {
 }
 
 PieceID Board::getPieceID(Pos square) const {
-    if (square.row < 0 || square.row >= 8 || square.column < 0 || square.column >= 8)
-        return InvalidPiece;
-    if (pieces[square.row][square.column] != nullptr) {
-        if (superposition.active &&
-            square.row == superposition.originalPos.row &&
-            square.column == superposition.originalPos.column)
-            return InvalidPiece;
+    if (!square.isValid()) return InvalidPiece;
+    if (pieces[square.row][square.column] != nullptr)
         return pieces[square.row][square.column]->getType();
-    }
-    if (superposition.active) {
-        for (auto& p : superposition.positions)
-            if (square.row == p.row && square.column == p.column)
-                return superposition.pieceType;
+    for (const auto& qp : quantumPieces) {
+        if (qp.id == suppressQuantumId) continue;
+        for (const auto& b : qp.branches)
+            if (b.pos == square) return qp.pieceType;
     }
     return InvalidPiece;
 }
 
 bool Board::isEmpty(Pos pos) const {
-    if (pos.row < 0 || pos.row >= 8 || pos.column < 0 || pos.column >= 8)
-        return false;
-    if (pieces[pos.row][pos.column] != nullptr) {
-        if (superposition.active &&
-            pos.row == superposition.originalPos.row &&
-            pos.column == superposition.originalPos.column)
-            return true;
-        return false;
-    }
-    if (superposition.active) {
-        for (auto& p : superposition.positions)
-            if (pos.row == p.row && pos.column == p.column)
-                return false;
+    if (!pos.isValid()) return false;
+    if (pieces[pos.row][pos.column] != nullptr) return false;
+    for (const auto& qp : quantumPieces) {
+        if (qp.id == suppressQuantumId) continue;
+        for (const auto& b : qp.branches)
+            if (b.pos == pos) return false;
     }
     return true;
 }
@@ -235,6 +214,26 @@ void Board::getPiecesMoves(Pos piecePos, std::vector<Pos>& movesAvailable){
     }
 }
 
+void Board::getQuantumBranchMoves(QuantumPieceId id, Pos branchPos, std::vector<Pos>& movesAvailable) {
+    movesAvailable.clear();
+    if (!branchPos.isValid()) return;
+    if (quantumPhysical.find(id) == quantumPhysical.end()) return;
+
+    materializeBranch(id, branchPos);
+    std::vector<Pos> rawMoves = getRawPieceMoves(branchPos);
+    for (auto& endPos : rawMoves) {
+        // A branch may not target another quantum piece's branch square —
+        // resolving "my ghost captures your ghost" needs both pieces to
+        // collapse in a mutually consistent order, which isn't implemented
+        // (see docs/QUANTUM_SPEC.md). Classical captures/promotions/checks
+        // from a branch are unaffected.
+        if (quantumPieceIdAt(endPos) != kInvalidQuantumId) continue;
+        Move trial{branchPos, endPos};
+        if (isLegalMove(trial)) movesAvailable.push_back(endPos);
+    }
+    dematerializeBranch(id, branchPos);
+}
+
 bool Board::isLegalMove(Move move) {
     SquareColor movingColor = pieces[move.start.row][move.start.column]->getColor();
     PieceID movingType = pieces[move.start.row][move.start.column]->getType();
@@ -261,10 +260,14 @@ bool Board::isLegalMove(Move move) {
         epCapturedPos = {move.start.row, move.end.column};
     }
 
-    // Move piece
+    // Move piece. This is a hypothetical simulation only — use seekTo (not
+    // setPosition) so hasMoved isn't mutated by merely checking legality.
+    // (setPosition here was a real bug: it permanently disabled castling the
+    // first time a piece's candidate moves were ever enumerated, since every
+    // candidate goes through this simulate-and-undo path.)
     auto captured = std::move(pieces[move.end.row][move.end.column]);
     pieces[move.end.row][move.end.column] = std::move(pieces[move.start.row][move.start.column]);
-    pieces[move.end.row][move.end.column]->setPosition(move.end);
+    pieces[move.end.row][move.end.column]->seekTo(move.end);
     pieces[move.start.row][move.start.column] = nullptr;
 
     // Remove en passant captured pawn in simulation
@@ -278,7 +281,7 @@ bool Board::isLegalMove(Move move) {
     if (isCastling) {
         capturedRookSquare = std::move(pieces[row][rookEndCol]);
         pieces[row][rookEndCol] = std::move(pieces[row][rookStartCol]);
-        pieces[row][rookEndCol]->setPosition({row, rookEndCol});
+        pieces[row][rookEndCol]->seekTo({row, rookEndCol});
     }
 
     bool inCheck = isInCheck(movingColor);
@@ -286,7 +289,7 @@ bool Board::isLegalMove(Move move) {
     // Undo rook
     if (isCastling) {
         pieces[row][rookStartCol] = std::move(pieces[row][rookEndCol]);
-        pieces[row][rookStartCol]->setPosition({row, rookStartCol});
+        pieces[row][rookStartCol]->seekTo({row, rookStartCol});
         pieces[row][rookEndCol] = std::move(capturedRookSquare);
     }
 
@@ -297,10 +300,18 @@ bool Board::isLegalMove(Move move) {
 
     // Undo piece move
     pieces[move.start.row][move.start.column] = std::move(pieces[move.end.row][move.end.column]);
-    pieces[move.start.row][move.start.column]->setPosition(move.start);
+    pieces[move.start.row][move.start.column]->seekTo(move.start);
     pieces[move.end.row][move.end.column] = std::move(captured);
 
     return !inCheck;
+}
+
+bool Board::isLegalBranchMove(QuantumPieceId id, Move move) {
+    if (quantumPhysical.find(id) == quantumPhysical.end()) return false;
+    materializeBranch(id, move.start);
+    bool legal = isLegalMove(move);
+    dematerializeBranch(id, move.start);
+    return legal;
 }
 
 Pos Board::findKing(SquareColor color) {
@@ -332,6 +343,28 @@ bool Board::isSquareAttacked(Pos square, SquareColor byColor) {
             }
         }
     }
+
+    // Every live branch of an enemy quantum piece counts as a threat — nobody
+    // (including its owner) knows which one is real, so the king must treat
+    // all of them as if they could be. See docs/QUANTUM_SPEC.md §4.3.
+    for (auto& qp : quantumPieces) {
+        if (qp.color != byColor) continue;
+        Piece* phys = physicalFor(qp.id);
+        if (!phys) continue;
+        QuantumPieceId saved = suppressQuantumId;
+        suppressQuantumId = qp.id;
+        for (auto& b : qp.branches) {
+            phys->seekTo(b.pos);
+            std::vector<Pos> attacks = phys->getAttackSquares();
+            for (auto& atk : attacks) {
+                if (atk.row == square.row && atk.column == square.column) {
+                    suppressQuantumId = saved;
+                    return true;
+                }
+            }
+        }
+        suppressQuantumId = saved;
+    }
     return false;
 }
 
@@ -359,6 +392,8 @@ bool Board::canCastleKingSide(Pos kingPos, SquareColor color) {
     if (pieces[row][4]->getType() != kingID) return false;
 
     // Rook must be present, unmoved, and actually be a rook of the right color
+    // (a rook that's currently quantum has no physical presence at [row][7],
+    // so this naturally (and correctly) reports castling unavailable).
     if (pieces[row][7] == nullptr || pieces[row][7]->getHasMoved()) return false;
     if (pieces[row][7]->getType() != rookID) return false;
 
@@ -386,6 +421,14 @@ bool Board::isCheckmate(SquareColor color) {
             if (!moves.empty()) return false;
         }
     }
+    for (auto& qp : quantumPieces) {
+        if (qp.color != color) continue;
+        for (auto& b : qp.branches) {
+            std::vector<Pos> moves;
+            getQuantumBranchMoves(qp.id, b.pos, moves);
+            if (!moves.empty()) return false;
+        }
+    }
     return true;
 }
 
@@ -397,6 +440,14 @@ bool Board::isStalemate(SquareColor color) {
             if (getPieceColor(pieces[i][j]->getType()) != color) continue;
             std::vector<Pos> moves;
             getPiecesMoves({i, j}, moves);
+            if (!moves.empty()) return false;
+        }
+    }
+    for (auto& qp : quantumPieces) {
+        if (qp.color != color) continue;
+        for (auto& b : qp.branches) {
+            std::vector<Pos> moves;
+            getQuantumBranchMoves(qp.id, b.pos, moves);
             if (!moves.empty()) return false;
         }
     }
@@ -431,76 +482,230 @@ bool Board::canCastleQueenSide(Pos kingPos, SquareColor color) {
     return true;
 }
 
-void Board::enterSuperposition(Pos original, const std::vector<Pos>& dests, PieceID type, SquareColor color) {
-    superposition.active = true;
-    superposition.originalPos = original;
-    superposition.positions = dests;
-    superposition.pieceType = type;
-    superposition.color = color;
+// --- Quantum piece lifecycle ------------------------------------------------
+
+QuantumPiece* Board::findQuantumPieceMut(QuantumPieceId id) {
+    for (auto& qp : quantumPieces) if (qp.id == id) return &qp;
+    return nullptr;
 }
 
-void Board::addSuperpositionPositions(const std::vector<Pos>& newDests) {
-    if (!superposition.active) return;
-    for (auto& p : newDests) {
-        bool dup = false;
-        for (auto& existing : superposition.positions)
-            if (existing.row == p.row && existing.column == p.column) { dup = true; break; }
-        if (!dup)
-            superposition.positions.push_back(p);
+const QuantumPiece* Board::findQuantumPieceConst(QuantumPieceId id) const {
+    for (auto& qp : quantumPieces) if (qp.id == id) return &qp;
+    return nullptr;
+}
+
+Piece* Board::physicalFor(QuantumPieceId id) {
+    auto it = quantumPhysical.find(id);
+    return it == quantumPhysical.end() ? nullptr : it->second.get();
+}
+
+void Board::materializeBranch(QuantumPieceId id, Pos at) {
+    auto it = quantumPhysical.find(id);
+    if (it == quantumPhysical.end()) return;
+    it->second->seekTo(at);
+    pieces[at.row][at.column] = std::move(it->second);
+    quantumPhysical.erase(it);
+    suppressQuantumId = id;
+}
+
+void Board::dematerializeBranch(QuantumPieceId id, Pos at) {
+    quantumPhysical[id] = std::move(pieces[at.row][at.column]);
+    pieces[at.row][at.column] = nullptr;
+    suppressQuantumId = kInvalidQuantumId;
+}
+
+QuantumPieceId Board::splitPiece(Pos originSquare, const std::vector<Pos>& dests, QuantumPieceId forceId) {
+    if (!originSquare.isValid() || dests.size() < 2) return kInvalidQuantumId;
+    auto& slot = pieces[originSquare.row][originSquare.column];
+    if (!slot) return kInvalidQuantumId;
+    PieceID type = slot->getType();
+    // Kings can never enter superposition: check/checkmate detection assumes
+    // exactly one square per king (findKing()), which a quantum king would
+    // break in a way that isn't fun to reason about. See docs/QUANTUM_SPEC.md.
+    if (type == WKing || type == BKing) return kInvalidQuantumId;
+    SquareColor color = slot->getColor();
+
+    QuantumPieceId id;
+    if (forceId != kInvalidQuantumId) {
+        id = forceId;
+        if (nextQuantumId <= id) nextQuantumId = id + 1;
+    } else {
+        id = nextQuantumId++;
     }
+    QuantumPiece qp;
+    qp.id = id;
+    qp.pieceType = type;
+    qp.color = color;
+    qp.homeSquare = originSquare;
+    double p = 1.0 / static_cast<double>(dests.size());
+    for (auto& d : dests) qp.branches.push_back({d, p, originSquare});
+    quantumPieces.push_back(qp);
+
+    slot->setPosition(originSquare); // leaving the origin square is a real move
+    quantumPhysical[id] = std::move(slot);
+    slot = nullptr;
+    return id;
 }
 
-void Board::collapseToPosition(Pos pos) {
-    if (!superposition.active) return;
-    Move move = {superposition.originalPos, pos};
-    movePiece(move);
-    superposition.active = false;
+bool Board::splitBranch(QuantumPieceId id, Pos branchSquare, const std::vector<Pos>& newDests) {
+    if (newDests.size() < 2) return false;
+    QuantumPiece* qp = findQuantumPieceMut(id);
+    if (!qp) return false;
+    auto it = std::find_if(qp->branches.begin(), qp->branches.end(),
+                            [&](const Branch& b){ return b.pos == branchSquare; });
+    if (it == qp->branches.end()) return false;
+
+    double parentProb = it->probability;
+    Pos parentPos = it->pos;
+    qp->branches.erase(it);
+    double childProb = parentProb / static_cast<double>(newDests.size());
+    for (auto& d : newDests) qp->branches.push_back({d, childProb, parentPos});
+    return true;
 }
 
-int Board::getSuperpositionProbability() const {
-    if (!superposition.active || superposition.positions.empty()) return 0;
-    return static_cast<int>(std::lround(100.0 / static_cast<double>(superposition.positions.size())));
-}
-
-float Board::getSuperpositionProbabilityF() const {
-    if (!superposition.active || superposition.positions.empty()) return 0.0f;
-    return 100.0f / static_cast<float>(superposition.positions.size());
-}
-
-Pos Board::collapseSuperposition() {
-    if (!superposition.active || superposition.positions.empty()) return {-1, -1};
-
-    std::uniform_int_distribution<int> dist(0, static_cast<int>(superposition.positions.size()) - 1);
-    Pos chosen = superposition.positions[static_cast<size_t>(dist(rng))];
-
-    Move move = {superposition.originalPos, chosen};
-    movePiece(move);
-
-    superposition.active = false;
-    return chosen;
-}
-
-bool Board::hasActiveSuperposition() const {
-    return superposition.active;
-}
-
-const SuperpositionState& Board::getSuperposition() const {
-    return superposition;
-}
-
-void Board::clearSuperposition() {
-    superposition.active = false;
-    superposition.positions.clear();
-}
-
-bool Board::isSuperpositionSquare(Pos pos) const {
-    if (!superposition.active) return false;
-    for (auto& p : superposition.positions)
-        if (pos.row == p.row && pos.column == p.column) return true;
+bool Board::moveBranch(QuantumPieceId id, Pos branchSquare, Pos dest) {
+    QuantumPiece* qp = findQuantumPieceMut(id);
+    if (!qp) return false;
+    for (auto& b : qp->branches) {
+        if (b.pos == branchSquare) {
+            b.cameFrom = b.pos;
+            b.pos = dest;
+            return true;
+        }
+    }
     return false;
 }
 
-bool Board::isSuperpositionOriginal(Pos pos) const {
-    if (!superposition.active) return false;
-    return pos.row == superposition.originalPos.row && pos.column == superposition.originalPos.column;
+Pos Board::collapse(QuantumPieceId id, PieceID promoteTo) {
+    QuantumPiece* qp = findQuantumPieceMut(id);
+    if (!qp || qp->branches.empty()) return {-1, -1};
+
+    std::vector<double> weights;
+    weights.reserve(qp->branches.size());
+    for (auto& b : qp->branches) weights.push_back(b.probability);
+    std::discrete_distribution<size_t> dist(weights.begin(), weights.end());
+    size_t winnerIdx = dist(rng);
+    Pos winner = qp->branches[winnerIdx].pos;
+    return collapseForced(id, winner, promoteTo);
+}
+
+Pos Board::collapseForced(QuantumPieceId id, Pos winner, PieceID promoteTo) {
+    QuantumPiece* qp = findQuantumPieceMut(id);
+    if (!qp || qp->branches.empty()) return {-1, -1};
+    PieceID type = qp->pieceType;
+
+    auto physIt = quantumPhysical.find(id);
+    if (physIt != quantumPhysical.end()) {
+        auto& destSlot = pieces[winner.row][winner.column];
+        destSlot.reset(); // whatever was captured at the winning square dies here
+        auto physOwned = std::move(physIt->second);
+        quantumPhysical.erase(physIt);
+        physOwned->setPosition(winner);
+        destSlot = std::move(physOwned);
+
+        // Promotion, if this branch resolves onto the last rank.
+        if ((type == WPawn || type == BPawn) && (winner.row == 0 || winner.row == 7)) {
+            SquareColor pc = getPieceColor(type);
+            PieceID pt = promoteTo;
+            if (pt == InvalidPiece) pt = (pc == White) ? WQueen : BQueen;
+            switch (pt) {
+                case WQueen:  case BQueen:  destSlot = std::make_unique<Queen>(pc,  winner, this); break;
+                case WRook:   case BRook:   destSlot = std::make_unique<Rook>(pc,   winner, this); break;
+                case WBishop: case BBishop: destSlot = std::make_unique<Bishop>(pc, winner, this); break;
+                case WKnight: case BKnight: destSlot = std::make_unique<Knight>(pc, winner, this); break;
+                default: break;
+            }
+        }
+    }
+
+    QuantumPieceId removeId = id;
+    quantumPieces.erase(std::remove_if(quantumPieces.begin(), quantumPieces.end(),
+                         [removeId](const QuantumPiece& q){ return q.id == removeId; }),
+                         quantumPieces.end());
+    return winner;
+}
+
+Board::CollapseOutcome Board::resolveAttack(QuantumPieceId id, Pos attackTarget, std::optional<Pos> forcedWinner) {
+    QuantumPiece* qp = findQuantumPieceMut(id);
+    if (!qp || qp->branches.empty()) return {false, {-1, -1}};
+
+    Pos winner;
+    if (forcedWinner) {
+        winner = *forcedWinner;
+    } else {
+        std::vector<double> weights;
+        weights.reserve(qp->branches.size());
+        for (auto& b : qp->branches) weights.push_back(b.probability);
+        std::discrete_distribution<size_t> dist(weights.begin(), weights.end());
+        winner = qp->branches[dist(rng)].pos;
+    }
+    bool hit = (winner == attackTarget);
+    PieceID type = qp->pieceType;
+
+    auto physIt = quantumPhysical.find(id);
+    if (hit) {
+        // Captured — destroyed. The caller is responsible for placing the
+        // attacking piece at attackTarget via its own movePiece() call.
+        if (physIt != quantumPhysical.end()) quantumPhysical.erase(physIt);
+    } else if (physIt != quantumPhysical.end()) {
+        // Survived — it really was at `winner` all along; place it there for
+        // real. `winner` can't already hold another piece (branch squares are
+        // only ever populated via legality-checked destinations).
+        auto& destSlot = pieces[winner.row][winner.column];
+        auto physOwned = std::move(physIt->second);
+        quantumPhysical.erase(physIt);
+        physOwned->setPosition(winner);
+        destSlot = std::move(physOwned);
+        if ((type == WPawn || type == BPawn) && (winner.row == 0 || winner.row == 7)) {
+            SquareColor pc = getPieceColor(type);
+            destSlot = std::make_unique<Queen>(pc, winner, this);
+        }
+    }
+
+    QuantumPieceId removeId = id;
+    quantumPieces.erase(std::remove_if(quantumPieces.begin(), quantumPieces.end(),
+                         [removeId](const QuantumPiece& q){ return q.id == removeId; }),
+                         quantumPieces.end());
+    return {hit, winner};
+}
+
+bool Board::quantumPieceThreatensSquare(QuantumPieceId id, Pos square) {
+    QuantumPiece* qp = findQuantumPieceMut(id);
+    if (!qp) return false;
+    Piece* phys = physicalFor(id);
+    if (!phys) return false;
+    QuantumPieceId saved = suppressQuantumId;
+    suppressQuantumId = id;
+    bool threatens = false;
+    for (auto& b : qp->branches) {
+        phys->seekTo(b.pos);
+        for (auto& atk : phys->getAttackSquares()) {
+            if (atk == square) { threatens = true; break; }
+        }
+        if (threatens) break;
+    }
+    suppressQuantumId = saved;
+    return threatens;
+}
+
+void Board::destroyQuantumPiece(QuantumPieceId id) {
+    quantumPhysical.erase(id);
+    quantumPieces.erase(std::remove_if(quantumPieces.begin(), quantumPieces.end(),
+                         [id](const QuantumPiece& q){ return q.id == id; }),
+                         quantumPieces.end());
+}
+
+QuantumPieceId Board::quantumPieceIdAt(Pos square) const {
+    for (auto& qp : quantumPieces)
+        for (auto& b : qp.branches)
+            if (b.pos == square) return qp.id;
+    return kInvalidQuantumId;
+}
+
+const QuantumPiece* Board::getQuantumPiece(QuantumPieceId id) const {
+    return findQuantumPieceConst(id);
+}
+
+const std::vector<QuantumPiece>& Board::getQuantumPieces() const {
+    return quantumPieces;
 }

@@ -1,0 +1,99 @@
+name: Release
+
+# Builds QuantumChess for macOS, Linux, and Windows and publishes them as
+# assets on a GitHub Release whenever a version tag (v*) is pushed.
+#
+# Each platform's job builds and uploads its own archive as a workflow
+# artifact; a final job downloads all of them and creates the release in one
+# shot, so three concurrent jobs never race to create/update the same release.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos
+            archive_ext: zip
+          - os: ubuntu-latest
+            name: linux
+            archive_ext: tar.gz
+          - os: windows-latest
+            name: windows
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libx11-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev libgl1-mesa-dev libglu1-mesa-dev
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --target QuantumChess --config Release -j 4
+
+      - name: Stage package (macOS/Linux)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          mkdir -p package/QuantumChess
+          cp build/QuantumChess package/QuantumChess/
+          cp -R assets package/QuantumChess/assets
+          cp README.md LICENSE package/QuantumChess/
+
+      - name: Stage package (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package/QuantumChess -Force | Out-Null
+          $exe = Get-ChildItem -Recurse -Filter QuantumChess.exe -Path build | Select-Object -First 1
+          Copy-Item $exe.FullName package/QuantumChess/
+          Copy-Item -Recurse assets package/QuantumChess/assets
+          Copy-Item README.md, LICENSE package/QuantumChess/
+
+      - name: Archive (zip)
+        if: matrix.archive_ext == 'zip'
+        shell: bash
+        run: |
+          cd package
+          zip -r "../QuantumChess-${{ matrix.name }}.zip" QuantumChess
+
+      - name: Archive (tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          cd package
+          tar -czf "../QuantumChess-${{ matrix.name }}.tar.gz" QuantumChess
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuantumChess-${{ matrix.name }}
+          path: QuantumChess-${{ matrix.name }}.${{ matrix.archive_ext }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true

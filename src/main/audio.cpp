@@ -36,7 +36,8 @@ Sound AudioManager::loadSound(const char* path) {
 
 void AudioManager::playMove()           { PlaySound(moveSound); }
 void AudioManager::playCapture()        { PlaySound(captureSound); }
-void AudioManager::playQuantumEnter()   { PlaySound(quantumEnterSound); }
+void AudioManager::playQuantumEnter()   { SetSoundPitch(quantumEnterSound, 1.0f); PlaySound(quantumEnterSound); }
+void AudioManager::playQuantumResplit() { SetSoundPitch(quantumEnterSound, 1.15f); PlaySound(quantumEnterSound); }
 void AudioManager::playQuantumCollapse(){ PlaySound(quantumCollapseSound); }
 void AudioManager::playCheck()          { PlaySound(checkSound); }
 void AudioManager::playCheckmate()      { PlaySound(checkmateSound); }

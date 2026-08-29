@@ -76,3 +76,23 @@ endif()
 # --- Install ------------------------------------------------------------------
 install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin)
 install(DIRECTORY assets DESTINATION share/quantumchess)
+
+# --- Tests ---------------------------------------------------------------------
+# Board's quantum mechanics (docs/QUANTUM_SPEC.md §11 Phase Q5), exercised with
+# a small dependency-free harness (tests/test_main.cpp) rather than Catch2 —
+# no network access was available to FetchContent it when this was written.
+# Board/Piece don't depend on raylib, so this target doesn't link it either.
+add_executable(QuantumChessTests
+    tests/test_main.cpp
+    src/main/board.cpp
+    src/main/types.cpp
+    ${PieceSources}
+)
+target_include_directories(QuantumChessTests PRIVATE include/main include/pieces)
+target_link_libraries(QuantumChessTests PRIVATE qc_warnings)
+target_compile_features(QuantumChessTests PRIVATE cxx_std_17)
+
+add_custom_target(test
+    COMMAND $<TARGET_FILE:QuantumChessTests>
+    DEPENDS QuantumChessTests
+)

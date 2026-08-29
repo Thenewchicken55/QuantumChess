@@ -40,6 +40,14 @@ static Rectangle titleButtonRect(int index, int w, int h) {
             (float)bw, (float)bh};
 }
 
+// One hue per simultaneous quantum piece so unrelated quantum pieces' ghosts
+// are visually distinguishable (docs/QUANTUM_SPEC.md §6). Cycled by id.
+static Color quantumHue(QuantumPieceId id) {
+    static const Color palette[] = {PURPLE, VIOLET, Color{0,180,180,255}, Color{200,120,0,255}};
+    if (id < 0) return PURPLE;
+    return palette[id % 4];
+}
+
 Window::Window()
     : rng(std::chrono::steady_clock::now().time_since_epoch().count()) {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
@@ -175,7 +183,11 @@ void Window::renderGame() {
     drawSuperpositionGhosts();
     highlightSquare(getSquare(getMouse()));
     highlightMovesSelected();
-    highlightCheckedKing();
+    // Only draw check highlighting once any ambiguous quantum threat to the
+    // current player's king has actually been resolved — otherwise this
+    // would show the conservative "maybe in check" guess before the dice
+    // roll (drawCheckResolutionOverlay, below) reveals the real answer.
+    if (checkAmbiguityResolvedThisTurn) highlightCheckedKing();
     drawMoveHistoryPanel();
     drawCapturedPiecesPanel();
 
@@ -189,8 +201,10 @@ void Window::renderGame() {
         DrawText((name+"'s turn").c_str(),20,20,30,BLACK);
         std::string m = quantumMode?"[Q] Quantum: ON":"[Q] Quantum: OFF";
         DrawText(m.c_str(),GetScreenWidth()-MeasureText(m.c_str(),22)-20,20,22,quantumMode?PURPLE:GRAY);
-        if (game.isInCheck(White)) DrawText("White in check",20,55,25,RED);
-        if (game.isInCheck(Black)) DrawText("Black in check",20,85,25,RED);
+        if (checkAmbiguityResolvedThisTurn) {
+            if (game.isInCheck(White)) DrawText("White in check",20,55,25,RED);
+            if (game.isInCheck(Black)) DrawText("Black in check",20,85,25,RED);
+        }
     }
     if (passClickRequired && !isNetworkGame()) {
         DrawRectangle(0,0,GetScreenWidth(),GetScreenHeight(),Fade(BLACK,0.5f));
@@ -200,11 +214,10 @@ void Window::renderGame() {
     if (showDebug) drawDebugOverlay();
     drawPromotionDialog();
     drawCommitDialog();
+    drawCheckResolutionOverlay();
     if (dragging) {
         float sq = boardWidth / 8;
         int pieceID = game.getPieceID(dragStart);
-        if (pieceID == InvalidPiece && game.isSuperpositionOriginal(dragStart))
-            pieceID = game.getSuperposition().pieceType;
         if (pieceID != InvalidPiece)
             drawPiece(pieceID, {dragMousePos.x - sq/2, dragMousePos.y - sq/2}, 0.8f);
     }
@@ -220,10 +233,6 @@ void Window::render() {
 Vector2 Window::getMouse() {
     // raylib's GetMousePosition() already returns client-area coordinates
     // (relative to the window's drawable region, excluding the title bar).
-    // The previous +22 Y offset was a macOS-specific workaround for a
-    // SetWindowPosition quirk; it broke input on other platforms and masked
-    // the real issue. If a macOS offset is needed again, gate it behind
-    // __APPLE__ and GetWindowPosition() rather than hardcoding 22.
     return GetMousePosition();
 }
 
@@ -303,9 +312,12 @@ void Window::startGame() {
     if (playerNameBlack.empty()) playerNameBlack="Black";
     game.resetBoard(); gameState=selectPiece; currentPlayer=White; gameOver=false; gameOverMessage.clear();
     validMovePositions.clear(); moves={}; lastMove={{-1,-1},{-1,-1}}; passClickRequired=false;
+    selectedQuantumId = kInvalidQuantumId;
     waitingForOpponent=(gameMode==MODE_NETWORK_CLIENT); quantumMode=true; currentScreen=SCREEN_PLAYING;
     moveHistory.clear(); capturedByWhite.clear(); capturedByBlack.clear();
-    promotionPending=false; boardFlipped=false;
+    promotionPending=false; promotionIsQuantumBranch=false; boardFlipped=false;
+    checkAmbiguityResolvedThisTurn=false; resolvingCheck=false; checkResolveTimer=0.0f;
+    pendingCheckResolutions.clear();
 }
 
 void Window::sendNetworkMove(Move m, NetMsgType t, int promoteTo) {
@@ -315,6 +327,57 @@ void Window::sendNetworkMove(Move m, NetMsgType t, int promoteTo) {
     msg.data[0] = m.start.row; msg.data[1] = m.start.column;
     msg.data[2] = m.end.row; msg.data[3] = m.end.column;
     msg.data[4] = promoteTo;
+    net.sendMessage(msg);
+}
+
+void Window::sendNetworkSplit(QuantumPieceId qid, Pos origin, const std::vector<Pos>& dests) {
+    if (!isNetworkGame()) return;
+    NetMessage msg;
+    msg.type = NetMsgType::Split;
+    msg.qid = qid;
+    msg.data[0] = origin.row; msg.data[1] = origin.column;
+    msg.destinations = dests;
+    net.sendMessage(msg);
+}
+
+void Window::sendNetworkResplit(QuantumPieceId qid, Pos branchPos, const std::vector<Pos>& dests) {
+    if (!isNetworkGame()) return;
+    NetMessage msg;
+    msg.type = NetMsgType::Resplit;
+    msg.qid = qid;
+    msg.data[0] = branchPos.row; msg.data[1] = branchPos.column;
+    msg.destinations = dests;
+    net.sendMessage(msg);
+}
+
+void Window::sendNetworkBranchMove(QuantumPieceId qid, Pos branchPos, Pos dest) {
+    if (!isNetworkGame()) return;
+    NetMessage msg;
+    msg.type = NetMsgType::BranchMove;
+    msg.qid = qid;
+    msg.data[0] = branchPos.row; msg.data[1] = branchPos.column;
+    msg.data[2] = dest.row; msg.data[3] = dest.column;
+    net.sendMessage(msg);
+}
+
+void Window::sendNetworkCollapse(QuantumPieceId qid, Pos resolved, PieceID promoteTo, bool wasMissAttempt) {
+    if (!isNetworkGame()) return;
+    NetMessage msg;
+    msg.type = NetMsgType::Collapse;
+    msg.qid = qid;
+    msg.data[0] = resolved.row; msg.data[1] = resolved.column;
+    msg.data[2] = (int)promoteTo;
+    msg.data[3] = wasMissAttempt ? 1 : 0;
+    net.sendMessage(msg);
+}
+
+void Window::sendNetworkCheckResolve(QuantumPieceId qid, Pos resolved, PieceID promoteTo) {
+    if (!isNetworkGame()) return;
+    NetMessage msg;
+    msg.type = NetMsgType::CheckResolve;
+    msg.qid = qid;
+    msg.data[0] = resolved.row; msg.data[1] = resolved.column;
+    msg.data[2] = (int)promoteTo;
     net.sendMessage(msg);
 }
 
@@ -339,6 +402,7 @@ void Window::executeNormalMove(Move m) {
     if (isPromotionMove(m)) {
         // Defer execution until the player picks a piece in the dialog.
         promotionPending = true;
+        promotionIsQuantumBranch = false;
         promotionColor = currentPlayer;
         promotionSquare = m.end;
         promotionMove = m;
@@ -358,16 +422,129 @@ void Window::executeNormalMove(Move m) {
     endTurn();
 }
 
+void Window::attemptCaptureOnEnemyBranch(Move attackerMove, QuantumPieceId enemyQid) {
+    const QuantumPiece* qp = game.getQuantumPiece(enemyQid);
+    PieceID enemyType = qp ? qp->pieceType : InvalidPiece;
+    PieceID movedType = game.getPieceID(attackerMove.start);
+
+    auto outcome = game.resolveAttack(enemyQid, attackerMove.end);
+    dragging = false;
+    validMovePositions.clear();
+    audio.playQuantumCollapse();
+
+    if (outcome.hit) {
+        game.movePiece(attackerMove);
+        lastMove = attackerMove;
+        if (currentPlayer == White) capturedByWhite.push_back(enemyType);
+        else capturedByBlack.push_back(enemyType);
+        audio.playCapture();
+        recordMove(attackerMove, movedType, true);
+        // No separate Collapse message needed: the receiver derives the hit
+        // entirely from this Move message's destination matching one of
+        // their own live branches (see processNetworkMessages' Move case) —
+        // sending one too would double-toggle whose turn it is.
+        sendNetworkMove(attackerMove, NetMsgType::Move);
+    } else {
+        lastMove = {attackerMove.start, outcome.resolved};
+        audio.playMiss();
+        // Tell the peer definitively where this quantum piece survived, so
+        // both boards agree without the peer re-rolling (see
+        // docs/QUANTUM_SPEC.md §9). data[3]=1 tells the peer to play the miss
+        // cue instead of treating this as a normal move/capture reveal.
+        sendNetworkCollapse(enemyQid, outcome.resolved, InvalidPiece, /*wasMissAttempt=*/true);
+    }
+    endTurn();
+}
+
+void Window::executeBranchMove(QuantumPieceId qid, Pos branchPos, Pos dest, PieceID promoteTo) {
+    const QuantumPiece* qpConst = game.getQuantumPiece(qid);
+    if (!qpConst) return;
+    PieceID pieceType = qpConst->pieceType;
+    bool wasCaptureTarget = !game.isEmpty(dest);
+    PieceID capturedPreview = wasCaptureTarget ? game.getPieceID(dest) : InvalidPiece;
+
+    game.moveBranch(qid, branchPos, dest);
+
+    bool reachesLastRank = (pieceType==WPawn||pieceType==BPawn) && (dest.row==0||dest.row==7);
+    // Whether this move *delivers check* is deliberately not a trigger here:
+    // that's now handled uniformly (and more correctly) by
+    // maybeResolveCheckAmbiguity() at the start of the opponent's turn,
+    // which checks every enemy quantum piece against their king rather than
+    // just the one branch that just moved — see docs/QUANTUM_SPEC.md addendum.
+    bool deterministic = wasCaptureTarget || reachesLastRank;
+
+    if (!deterministic) {
+        audio.playMove();
+        lastMove = {branchPos, dest};
+        sendNetworkBranchMove(qid, branchPos, dest);
+        endTurn();
+        return;
+    }
+
+    if (reachesLastRank && promoteTo == InvalidPiece) {
+        // Defer to the promotion dialog; performPromotion() re-enters here
+        // with the chosen piece type once the player picks one.
+        promotionPending = true;
+        promotionIsQuantumBranch = true;
+        promotionQuantumId = qid;
+        promotionBranchDest = dest;
+        promotionColor = currentPlayer;
+        return;
+    }
+
+    Pos resolved = game.collapse(qid, promoteTo);
+    lastMove = {branchPos, resolved};
+    audio.playQuantumCollapse();
+    if (resolved == dest) {
+        if (wasCaptureTarget) {
+            if (currentPlayer == White) capturedByWhite.push_back(capturedPreview);
+            else capturedByBlack.push_back(capturedPreview);
+            audio.playCapture();
+        } else {
+            audio.playMove();
+        }
+    } else {
+        audio.playMiss();
+    }
+    sendNetworkCollapse(qid, resolved, promoteTo);
+    endTurn();
+}
+
+void Window::commitSplit() {
+    std::vector<Pos> nd = {moves.m1.end, moves.m2.end};
+    lastMove = {moves.m1.start, moves.m1.end};
+    validMovePositions.clear();
+    if (selectedQuantumId == kInvalidQuantumId) {
+        QuantumPieceId id = game.splitPiece(moves.m1.start, nd);
+        audio.playQuantumEnter();
+        sendNetworkSplit(id, moves.m1.start, nd);
+    } else {
+        game.splitBranch(selectedQuantumId, moves.m1.start, nd);
+        audio.playQuantumResplit();
+        sendNetworkResplit(selectedQuantumId, moves.m1.start, nd);
+    }
+    endTurn();
+}
+
 void Window::endTurn() {
     currentPlayer = (currentPlayer==White)?Black:White;
-    checkGameEnd();
-    if (gameOver) audio.playCheckmate();
-    else if (game.isInCheck(currentPlayer)) audio.playCheck();
-    if (gameMode==MODE_HOTSEAT&&!gameOver) passClickRequired=true;
+    selectedQuantumId = kInvalidQuantumId;
+    // Whether currentPlayer is actually in check/checkmated is NOT decided
+    // here — if an enemy quantum piece ambiguously threatens their king, that
+    // must resolve via maybeResolveCheckAmbiguity()'s dice-roll first (see
+    // docs/QUANTUM_SPEC.md addendum). Calling checkGameEnd()/playing a check
+    // sound here would leak the conservative "maybe in check" guess before
+    // it's actually been resolved.
+    checkAmbiguityResolvedThisTurn = false;
+    // Always show the "pass to X" beat in hot-seat, even if this move just
+    // ended the game — it doubles as the "click to reveal the result" beat
+    // for a potential dice-roll, and avoids a chicken-and-egg with gameOver
+    // not being known until after that resolves.
+    if (gameMode==MODE_HOTSEAT) passClickRequired=true;
     // In a network game the player who just moved must wait for the opponent.
     // Without this, the local side could move the opponent's pieces between
     // sending the move and receiving the reply.
-    if (isNetworkGame() && !gameOver) waitingForOpponent = true;
+    if (isNetworkGame()) waitingForOpponent = true;
     gameState = selectPiece;
 }
 
@@ -399,8 +576,38 @@ void Window::pollEvents() {
         handleSetupKeyInput();
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) handleSetupClick();
     } else if (currentScreen==SCREEN_PLAYING) {
+        if (!gameOver && resolvingCheck) {
+            float prevTimer = checkResolveTimer;
+            checkResolveTimer -= GetFrameTime();
+            // A soft tick every ~0.15s for a "rolling dice" feel.
+            if (checkResolveTimer > 0.0f && (int)(prevTimer/0.15f) != (int)(checkResolveTimer/0.15f))
+                audio.playButtonClick();
+            if (checkResolveTimer <= 0.0f) finishCheckResolution();
+            return; // input frozen until the roll concludes
+        }
+        if (!gameOver && !waitingForOpponent && !passClickRequired && !checkAmbiguityResolvedThisTurn)
+            maybeResolveCheckAmbiguity();
+
         if (IsKeyPressed(KEY_R)&&!isNetworkGame()) restartGame();
-        if (IsKeyPressed(KEY_Q)&&!gameOver&&!waitingForOpponent) { quantumMode=!quantumMode; audio.playButtonClick(); }
+        if (IsKeyPressed(KEY_Q)&&!gameOver&&!waitingForOpponent) {
+            bool wasOn = quantumMode;
+            quantumMode = !quantumMode;
+            audio.playButtonClick();
+            // Turning quantum mode off mid-pick cancels the in-progress
+            // quantum move (the second destination and/or the confirm
+            // dialog), falling back to picking a single normal destination
+            // for the same piece/branch instead of leaving it stranded.
+            if (wasOn && (gameState==selectDest2 || gameState==quantumConfirm)) {
+                moves.m1.end = {-1,-1};
+                moves.m2.end = {-1,-1};
+                dragging = false;
+                gameState = selectDest1;
+                if (selectedQuantumId != kInvalidQuantumId)
+                    game.getQuantumBranchMoves(selectedQuantumId, moves.m1.start, validMovePositions);
+                else
+                    game.getPiecesMoves(moves.m1.start, validMovePositions);
+            }
+        }
         if (IsKeyPressed(KEY_F)&&!gameOver&&!waitingForOpponent&&!isNetworkGame()) { boardFlipped=!boardFlipped; audio.playButtonClick(); }
         if (IsKeyPressed(KEY_M)) { audioEnabled=!audioEnabled; audio.setVolume(audioEnabled?1.0f:0.0f); }
         if (gameState==quantumConfirm && IsKeyPressed(KEY_ESCAPE)) {
@@ -409,39 +616,32 @@ void Window::pollEvents() {
         if (dragging) dragMousePos = getMouse();
         if (gameState==selectDest1 && dragging && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
             Pos up = getSquare(getMouse());
+            dragging = false;
             if (up.row != -1 && std::find(validMovePositions.begin(), validMovePositions.end(), up) != validMovePositions.end()) {
-                dragging = false;
-                bool isOpponentGhost = game.isSuperpositionSquare(up) && game.hasActiveSuperposition() && game.getSuperposition().color != currentPlayer;
-                if (isOpponentGhost) {
-                    Pos orig = game.getSuperposition().originalPos;
-                    Pos result = game.collapseSuperposition();
-                    lastMove = {orig, result};
-                    if (result == up) {
-                        Move mv = {moves.m1.start, result}; game.movePiece(mv); lastMove = mv; audio.playCapture();
-                        sendNetworkMove(mv, NetMsgType::Move);
-                    } else {
-                        audio.playMiss();
-                        sendNetworkMove({{-1,-1},{-1,-1}}, NetMsgType::Miss);
-                    }
-                    validMovePositions.clear(); endTurn();
+                QuantumPieceId enemyQid = game.quantumPieceIdAt(up);
+                bool upIsEnemyGhost = enemyQid != kInvalidQuantumId &&
+                    game.getQuantumPiece(enemyQid)->color != currentPlayer;
+                if (upIsEnemyGhost) {
+                    attemptCaptureOnEnemyBranch({moves.m1.start, up}, enemyQid);
                 } else {
                     moves.m1.end = up;
-                    if (quantumMode) { audio.playButtonClick(); gameState = selectDest2; }
+                    // If there's only ever one legal destination, quantum
+                    // mode has nothing to split against — just play it as a
+                    // normal, fully deterministic move.
+                    if (quantumMode && validMovePositions.size() > 1) { audio.playButtonClick(); gameState = selectDest2; }
                     else {
                         validMovePositions.clear();
-                        if (game.isSuperpositionSquare(moves.m1.end) && game.hasActiveSuperposition()) {
-                            game.collapseToPosition(moves.m1.end); lastMove = moves.m1;
-                            sendNetworkMove(moves.m1, NetMsgType::Move);
-                            endTurn();
+                        if (selectedQuantumId != kInvalidQuantumId) {
+                            executeBranchMove(selectedQuantumId, moves.m1.start, up);
                         } else {
                             executeNormalMove(moves.m1);
                         }
                     }
                 }
             } else {
-                dragging = false;
                 validMovePositions.clear();
                 moves = {};
+                selectedQuantumId = kInvalidQuantumId;
                 gameState = selectPiece;
             }
         }
@@ -456,41 +656,99 @@ void Window::processNetworkMessages() {
     while (true) {
         NetMessage msg = net.receiveMessage();
         if (msg.type==NetMsgType::None) break;
+
+        bool advancesTurn = true;
+
         switch (msg.type) {
-        case NetMsgType::Quantum: {
+        case NetMsgType::Split: {
             Pos o={msg.data[0],msg.data[1]};
-            std::vector<Pos> d={{msg.data[2],msg.data[3]},{msg.data[4],msg.data[5]}};
-            auto side = (currentPlayer==White)?Black:White;
-            // If the opponent is re-entering superposition on an already-active
-            // superposition piece, we must add positions rather than overwrite,
-            // and use the existing pieceType (getPieceID(originalPos) returns
-            // InvalidPiece because the original square is masked).
-            if (game.hasActiveSuperposition() && game.isSuperpositionOriginal(o)) {
-                game.addSuperpositionPositions(d);
-            } else {
-                PieceID pt = game.getPieceID(o);
-                if (pt == InvalidPiece) pt = game.getSuperposition().pieceType;
-                game.enterSuperposition(o, d, pt, side);
-            }
+            game.splitPiece(o, msg.destinations, msg.qid);
             audio.playQuantumEnter();
-            currentPlayer = side; waitingForOpponent=false;
+            lastMove = {o, msg.destinations.empty()? o : msg.destinations[0]};
+            break;
+        }
+        case NetMsgType::Resplit: {
+            Pos b={msg.data[0],msg.data[1]};
+            game.splitBranch(msg.qid, b, msg.destinations);
+            audio.playQuantumResplit();
+            lastMove = {b, msg.destinations.empty()? b : msg.destinations[0]};
+            break;
+        }
+        case NetMsgType::BranchMove: {
+            Pos b={msg.data[0],msg.data[1]};
+            Pos d={msg.data[2],msg.data[3]};
+            game.moveBranch(msg.qid, b, d);
+            audio.playMove();
+            lastMove = {b, d};
+            break;
+        }
+        case NetMsgType::Collapse: {
+            Pos resolved={msg.data[0],msg.data[1]};
+            PieceID promoteTo = (msg.data[2] >= 0 && msg.data[2] <= 11) ? (PieceID)msg.data[2] : InvalidPiece;
+            bool wasMissAttempt = msg.data[3] == 1;
+            bool wasCapture = !wasMissAttempt && !game.isEmpty(resolved);
+            PieceID capturedPiece = wasCapture ? game.getPieceID(resolved) : InvalidPiece;
+            game.collapseForced(msg.qid, resolved, promoteTo);
+            audio.playQuantumCollapse();
+            if (wasMissAttempt) {
+                audio.playMiss();
+            } else if (wasCapture) {
+                // currentPlayer here is still "whoever's turn this message
+                // concludes," matching the Move-message convention below.
+                if (currentPlayer == White) capturedByWhite.push_back(capturedPiece);
+                else capturedByBlack.push_back(capturedPiece);
+                audio.playCapture();
+            } else {
+                audio.playMove();
+            }
+            lastMove = {resolved, resolved};
+            break;
+        }
+        case NetMsgType::CheckResolve: {
+            // Resolves an ambiguous threat to OUR OWN king that the on-turn
+            // peer just rolled for (see Window::finishCheckResolution) — this
+            // never toggles the turn, since the turn already changed via an
+            // earlier message.
+            Pos resolved={msg.data[0],msg.data[1]};
+            PieceID promoteTo = (msg.data[2] >= 0 && msg.data[2] <= 11) ? (PieceID)msg.data[2] : InvalidPiece;
+            game.collapseForced(msg.qid, resolved, promoteTo);
+            audio.playQuantumCollapse();
+            lastMove = {resolved, resolved};
+            advancesTurn = false;
             break;
         }
         case NetMsgType::Move: {
             Move mv={{msg.data[0],msg.data[1]},{msg.data[2],msg.data[3]}};
             int promoteTo = msg.data[4];
-            // Detect capture: destination occupied OR en passant
-            bool wasCapture = !game.isEmpty(mv.end);
-            PieceID capturedPiece = wasCapture ? game.getPieceID(mv.end) : InvalidPiece;
+
+            // If the destination is one of OUR OWN quantum pieces' branches,
+            // the opponent's move just captured it — tear down our
+            // bookkeeping before placing their piece (see
+            // attemptCaptureOnEnemyBranch / docs/QUANTUM_SPEC.md §9).
+            QuantumPieceId victimQid = game.quantumPieceIdAt(mv.end);
+            PieceID victimType = InvalidPiece;
+            bool victimCapture = false;
+            if (victimQid != kInvalidQuantumId) {
+                const QuantumPiece* vqp = game.getQuantumPiece(victimQid);
+                victimType = vqp ? vqp->pieceType : InvalidPiece;
+                victimCapture = true;
+            }
+
+            bool wasCapture = victimCapture || !game.isEmpty(mv.end);
+            PieceID capturedPiece = victimCapture ? victimType
+                                   : (wasCapture ? game.getPieceID(mv.end) : InvalidPiece);
             bool isEp = false;
             PieceID movedType = game.getPieceID(mv.start);
-            if ((movedType==WPawn||movedType==BPawn) && mv.end.column!=mv.start.column && game.isEmpty(mv.end)) {
+            if (!victimCapture && (movedType==WPawn||movedType==BPawn) && mv.end.column!=mv.start.column && game.isEmpty(mv.end)) {
                 Pos ep = game.getEnPassantTarget();
                 if (mv.end.row==ep.row && mv.end.column==ep.column) {
                     wasCapture = true; isEp = true;
                     capturedPiece = (currentPlayer==White) ? BPawn : WPawn;
                 }
             }
+
+            if (victimQid != kInvalidQuantumId) game.destroyQuantumPiece(victimQid);
+
             PieceID promotePiece = (promoteTo >= 0 && promoteTo <= 11) ? (PieceID)promoteTo : InvalidPiece;
             game.movePiece(mv, promotePiece); lastMove=mv;
             if (wasCapture) {
@@ -501,25 +759,57 @@ void Window::processNetworkMessages() {
                 audio.playMove();
             }
             (void)isEp;
-            currentPlayer=(currentPlayer==White)?Black:White;
-            checkGameEnd();
-            if(gameOver) audio.playCheckmate(); else if(game.isInCheck(currentPlayer)) audio.playCheck();
-            waitingForOpponent=false;
             break;
         }
-        case NetMsgType::Miss:
-            // Opponent attempted to capture a superposition ghost and missed.
-            // Their turn ends; it is now our turn.
-            audio.playMiss();
+        case NetMsgType::Disconnect:
+            gameOver=true; gameOverMessage="Opponent disconnected"; waitingForOpponent=false;
+            advancesTurn = false;
+            break;
+        default:
+            // Miss is unused (a capture-attempt miss is now folded into
+            // Collapse's wasMissAttempt flag, above) but kept in the enum for
+            // wire compatibility — falls through here as a harmless no-op.
+            advancesTurn = false;
+            break;
+        }
+
+        if (advancesTurn) {
             currentPlayer=(currentPlayer==White)?Black:White;
             waitingForOpponent=false;
-            checkGameEnd();
-            if(gameOver) audio.playCheckmate();
-            break;
-        case NetMsgType::Disconnect: gameOver=true; gameOverMessage="Opponent disconnected"; waitingForOpponent=false; break;
-        default: break;
+            checkAmbiguityResolvedThisTurn = false;
         }
+        // Only safe to trust/announce game-end once no ambiguous quantum
+        // threat remains against currentPlayer's king — see
+        // finalizeIfNoAmbiguity(). Skip once the game has already ended.
+        if (msg.type != NetMsgType::Disconnect && !gameOver) finalizeIfNoAmbiguity();
     }
+}
+
+bool Window::trySelect(Pos sp) {
+    QuantumPieceId qid = game.quantumPieceIdAt(sp);
+    bool ok;
+    if (qid != kInvalidQuantumId) {
+        const QuantumPiece* qp = game.getQuantumPiece(qid);
+        ok = qp && qp->color == currentPlayer;
+    } else {
+        ok = !game.isEmpty(sp) && getPieceColor(game.getPieceID(sp)) == currentPlayer;
+    }
+    if (!ok) { audio.playMoveInvalid(); return false; }
+
+    validMovePositions.clear();
+    if (qid != kInvalidQuantumId) game.getQuantumBranchMoves(qid, sp, validMovePositions);
+    else game.getPiecesMoves(sp, validMovePositions);
+
+    if (validMovePositions.empty()) { audio.playMoveInvalid(); return false; }
+
+    selectedQuantumId = qid;
+    moves.m1.start = sp; moves.m2.start = sp;
+    audio.playButtonClick();
+    dragging = true;
+    dragStart = sp;
+    dragMousePos = getMouse();
+    gameState = selectDest1;
+    return true;
 }
 
 void Window::handleLeftMouseDown() {
@@ -531,74 +821,45 @@ void Window::handleLeftMouseDown() {
     switch (gameState) {
 
     case selectPiece: {
-        // If clicking on own superposition ghost, redirect to original position
-        if (game.isSuperpositionSquare(sp) && game.hasActiveSuperposition() && game.getSuperposition().color == currentPlayer) {
-            sp = game.getSuperposition().originalPos;
-        }
-        // Select own piece (or start drag)
-        bool sel = !game.isEmpty(sp)&&getPieceColor(game.getPieceID(sp))==currentPlayer;
-        if (!sel&&game.isSuperpositionOriginal(sp)) sel=game.getSuperposition().color==currentPlayer;
-        if (!sel) { audio.playMoveInvalid(); break; }
-        game.getPiecesMoves(sp,validMovePositions);
-        if (game.isSuperpositionOriginal(sp)&&game.hasActiveSuperposition())
-            for (auto& p : game.getSuperposition().positions)
-                if (std::find(validMovePositions.begin(),validMovePositions.end(),p)==validMovePositions.end())
-                    validMovePositions.push_back(p);
-        if (validMovePositions.empty()) { audio.playMoveInvalid(); validMovePositions.clear(); break; }
-        moves.m1.start=sp; moves.m2.start=sp;
-        audio.playButtonClick();
-        dragging = true;
-        dragStart = sp;
-        dragMousePos = getMouse();
-        gameState=selectDest1;
+        trySelect(sp);
         break;
     }
 
     case selectDest1: {
         if (dragging) break; // drag release handler in pollEvents will process this
-        // If clicking on own superposition ghost, redirect to original position
-        if (game.isSuperpositionSquare(sp) && game.hasActiveSuperposition() && game.getSuperposition().color == currentPlayer) {
-            sp = game.getSuperposition().originalPos;
+
+        // Re-selecting one of the current player's own pieces/branches?
+        QuantumPieceId qidAtSp = game.quantumPieceIdAt(sp);
+        bool isOwnPiece = (qidAtSp != kInvalidQuantumId && game.getQuantumPiece(qidAtSp)->color == currentPlayer) ||
+                          (qidAtSp == kInvalidQuantumId && !game.isEmpty(sp) && getPieceColor(game.getPieceID(sp)) == currentPlayer);
+        if (isOwnPiece) {
+            if (!trySelect(sp)) { dragging=false; gameState=selectPiece; }
+            break;
         }
-        // Re-select own piece
-        bool sel = !game.isEmpty(sp)&&getPieceColor(game.getPieceID(sp))==currentPlayer;
-        if (!sel&&game.isSuperpositionOriginal(sp)) sel=game.getSuperposition().color==currentPlayer;
-        if (sel) {
-            game.getPiecesMoves(sp,validMovePositions);
-            if (game.isSuperpositionOriginal(sp)&&game.hasActiveSuperposition())
-                for (auto& p : game.getSuperposition().positions)
-                    if (std::find(validMovePositions.begin(),validMovePositions.end(),p)==validMovePositions.end())
-                        validMovePositions.push_back(p);
-            if (validMovePositions.empty()) { audio.playMoveInvalid(); validMovePositions.clear(); dragging=false; gameState=selectPiece; break; }
-            moves.m1.start=sp; moves.m2.start=sp; audio.playButtonClick(); dragging=true; dragStart=sp; break;
-        }
-        // Validate
+
         if (std::find(validMovePositions.begin(),validMovePositions.end(),sp)==validMovePositions.end()) {
             audio.playMoveInvalid(); break;
         }
-        // Opponent ghost → capture attempt (collapse as part of move)
-        if (game.isSuperpositionSquare(sp)&&game.hasActiveSuperposition()&&game.getSuperposition().color!=currentPlayer) {
-            Pos orig=game.getSuperposition().originalPos; Pos result=game.collapseSuperposition();
-            lastMove={orig,result};
-            if (result==sp) {
-                Move mv={moves.m1.start,result}; game.movePiece(mv); lastMove=mv; audio.playCapture();
-                sendNetworkMove(mv, NetMsgType::Move);
-            } else {
-                audio.playMiss();
-                sendNetworkMove({{-1,-1},{-1,-1}}, NetMsgType::Miss);
-            }
-            validMovePositions.clear(); dragging=false; endTurn(); break;
+
+        QuantumPieceId enemyQid = game.quantumPieceIdAt(sp);
+        if (enemyQid != kInvalidQuantumId) {
+            // Only reachable for a classical attacker — branch moves that
+            // would target an enemy branch are filtered out of
+            // validMovePositions (see Board::getQuantumBranchMoves).
+            attemptCaptureOnEnemyBranch({moves.m1.start, sp}, enemyQid);
+            break;
         }
-        // Own superposition ghost — treat as valid destination
+
         moves.m1.end=sp;
         dragging = false;
-        if (quantumMode) { audio.playButtonClick(); gameState=selectDest2; }
+        // If there's only ever one legal destination, quantum mode has
+        // nothing to split against — just play it as a normal, fully
+        // deterministic move.
+        if (quantumMode && validMovePositions.size() > 1) { audio.playButtonClick(); gameState=selectDest2; }
         else {
             validMovePositions.clear();
-            if (game.isSuperpositionSquare(moves.m1.end)&&game.hasActiveSuperposition()) {
-                game.collapseToPosition(moves.m1.end); lastMove=moves.m1;
-                sendNetworkMove(moves.m1, NetMsgType::Move);
-                endTurn();
+            if (selectedQuantumId != kInvalidQuantumId) {
+                executeBranchMove(selectedQuantumId, moves.m1.start, sp);
             } else {
                 executeNormalMove(moves.m1);
             }
@@ -609,8 +870,10 @@ void Window::handleLeftMouseDown() {
     case selectDest2: {
         if (sp.row==moves.m1.end.row&&sp.column==moves.m1.end.column) { moves.m1.end={-1,-1}; gameState=selectDest1; break; }
         if (std::find(validMovePositions.begin(),validMovePositions.end(),sp)==validMovePositions.end()) { audio.playMoveInvalid(); break; }
-        // Block only friendly pieces (can't land on your own piece)
-        if (!game.isEmpty(sp)&&!game.isSuperpositionSquare(sp)) {
+        // Block only opposing pieces we can't land two branches on top of;
+        // friendly-occupied and enemy-quantum-branch squares are already
+        // excluded from validMovePositions.
+        if (!game.isEmpty(sp)) {
             PieceID targetPiece = game.getPieceID(sp);
             if (getPieceColor(targetPiece) == currentPlayer) { audio.playMoveInvalid(); break; }
         }
@@ -635,35 +898,125 @@ void Window::checkGameEnd() {
     }
 }
 
+std::vector<QuantumPieceId> Window::findAmbiguousThreats(SquareColor kingColor) {
+    std::vector<QuantumPieceId> threats;
+    Pos kingPos = game.findKing(kingColor);
+    if (!kingPos.isValid()) return threats;
+    SquareColor enemy = (kingColor==White) ? Black : White;
+    for (auto& qp : game.getQuantumPieces()) {
+        if (qp.color != enemy) continue;
+        if (game.quantumPieceThreatensSquare(qp.id, kingPos)) threats.push_back(qp.id);
+    }
+    return threats;
+}
+
+void Window::maybeResolveCheckAmbiguity() {
+    std::vector<QuantumPieceId> threats = findAmbiguousThreats(currentPlayer);
+    if (threats.empty()) {
+        checkAmbiguityResolvedThisTurn = true;
+        checkGameEnd();
+        if (gameOver) audio.playCheckmate();
+        else if (game.isInCheck(currentPlayer)) audio.playCheck();
+        return;
+    }
+    // Nobody — including the pieces' own owner — knows yet whether the king
+    // is really in check. Freeze input, show the dice-roll facade, and only
+    // then collapse these pieces for real. See docs/QUANTUM_SPEC.md addendum.
+    pendingCheckResolutions = threats;
+    resolvingCheck = true;
+    checkResolveTimer = 0.9f;
+    audio.playQuantumEnter();
+}
+
+void Window::finishCheckResolution() {
+    for (auto qid : pendingCheckResolutions) {
+        Pos resolved = game.collapse(qid);
+        sendNetworkCheckResolve(qid, resolved, InvalidPiece);
+    }
+    pendingCheckResolutions.clear();
+    resolvingCheck = false;
+    checkAmbiguityResolvedThisTurn = true;
+    audio.playQuantumCollapse();
+    checkGameEnd();
+    if (gameOver) audio.playCheckmate();
+    else if (game.isInCheck(currentPlayer)) audio.playCheck();
+}
+
+void Window::finalizeIfNoAmbiguity() {
+    // Network-receiving-side counterpart to maybeResolveCheckAmbiguity(): a
+    // pending threat here will resolve via an incoming CheckResolve message
+    // from whichever peer is authoritative for that roll, so it's only safe
+    // to trust/announce game-end once none remain.
+    if (!findAmbiguousThreats(currentPlayer).empty()) return;
+    checkGameEnd();
+    if (gameOver) audio.playCheckmate();
+    else if (game.isInCheck(currentPlayer)) audio.playCheck();
+}
+
 void Window::restartGame() {
     game.resetBoard(); gameState=selectPiece; currentPlayer=White; gameOver=false; gameOverMessage.clear();
     validMovePositions.clear(); moves={}; lastMove={{-1,-1},{-1,-1}}; passClickRequired=false; waitingForOpponent=false;
+    selectedQuantumId = kInvalidQuantumId;
     quantumMode=true; currentScreen=SCREEN_SETUP;
     moveHistory.clear(); capturedByWhite.clear(); capturedByBlack.clear();
-    promotionPending=false; boardFlipped=false;
+    promotionPending=false; promotionIsQuantumBranch=false; boardFlipped=false;
+    checkAmbiguityResolvedThisTurn=false; resolvingCheck=false; checkResolveTimer=0.0f;
+    pendingCheckResolutions.clear();
 }
 
 void Window::drawSuperpositionGhosts() {
-    if (!game.hasActiveSuperposition()) return;
-    auto& sup = game.getSuperposition();
     float sq = boardWidth/8;
-    for (auto& p : sup.positions) {
-        drawPiece(sup.pieceType, getSquarePosition(p), 0.4f);
-        highlightSquare(p, Fade(PURPLE,0.2f));
-    }
-    for (size_t i=0; i<sup.positions.size(); ++i)
-        for (size_t j=i+1; j<sup.positions.size(); ++j) {
-            Vector2 a=getSquarePosition(sup.positions[i]), b=getSquarePosition(sup.positions[j]);
-            a.x+=sq/2; a.y+=sq/2; b.x+=sq/2; b.y+=sq/2;
-            DrawLineEx(a,b,3,Fade(PURPLE,0.5f));
+    for (auto& qp : game.getQuantumPieces()) {
+        Color hue = quantumHue(qp.id);
+        for (auto& b : qp.branches) {
+            // Being actively dragged to a new square — drawn as the floating
+            // piece under the cursor instead (see the `dragging` block at the
+            // end of renderGame()), so don't double-draw it here.
+            bool isDraggedGhost = dragging && qp.id == selectedQuantumId && b.pos == dragStart;
+            if (!isDraggedGhost) {
+                float alpha = 0.25f + 0.35f * static_cast<float>(b.probability); // more solid the more likely
+                drawPiece(qp.pieceType, getSquarePosition(b.pos), alpha);
+            }
+            highlightSquare(b.pos, Fade(hue,0.2f));
         }
-    int prob = game.getSuperpositionProbability();
-    std::string pct = std::to_string(prob)+"%";
-    int fs = std::max(14,(int)(sq/5));
-    for (auto& p : sup.positions) {
-        Vector2 pos = getSquarePosition(p);
-        DrawText(pct.c_str(), (int)(pos.x+sq/2-MeasureText(pct.c_str(),fs)/2), (int)(pos.y+sq/2-fs/2), fs, WHITE);
+        for (size_t i=0; i<qp.branches.size(); ++i)
+            for (size_t j=i+1; j<qp.branches.size(); ++j) {
+                Vector2 a=getSquarePosition(qp.branches[i].pos), b2=getSquarePosition(qp.branches[j].pos);
+                a.x+=sq/2; a.y+=sq/2; b2.x+=sq/2; b2.y+=sq/2;
+                DrawLineEx(a,b2,3,Fade(hue,0.5f));
+            }
+        int fs = std::max(14,(int)(sq/5));
+        for (auto& b : qp.branches) {
+            std::string pct = std::to_string((int)std::lround(b.probability*100.0)) + "%";
+            Vector2 pos = getSquarePosition(b.pos);
+            DrawText(pct.c_str(), (int)(pos.x+sq/2-MeasureText(pct.c_str(),fs)/2), (int)(pos.y+sq/2-fs/2), fs, WHITE);
+        }
     }
+}
+
+void Window::drawCheckResolutionOverlay() {
+    if (!resolvingCheck) return;
+    int w = GetScreenWidth(), h = GetScreenHeight();
+    DrawRectangle(0, 0, w, h, Fade(BLACK, 0.65f));
+    const char* title = "Resolving superposition...";
+    int tw = MeasureText(title, 32);
+    DrawText(title, w/2 - tw/2, h/2 - 100, 32, WHITE);
+
+    // Purely theatrical — the actual result is decided the instant the timer
+    // ends (see finishCheckResolution), never before. This is just selling
+    // the "it was always secretly decided, we're just finding out" framing.
+    int face = 1 + ((int)(GetTime() * 12.0)) % 6;
+    int boxSize = 90;
+    Rectangle box{(float)(w/2 - boxSize/2), (float)(h/2 - 30), (float)boxSize, (float)boxSize};
+    DrawRectangleRounded(box, 0.25f, 8, PURPLE);
+    DrawRectangleRoundedLines(box, 0.25f, 8, WHITE);
+    std::string faceStr = std::to_string(face);
+    DrawText(faceStr.c_str(), (int)(box.x + boxSize/2 - MeasureText(faceStr.c_str(), 40)/2),
+             (int)(box.y + boxSize/2 - 20), 40, WHITE);
+
+    const char* sub = "figuring out where the pieces really are...";
+    int sw = MeasureText(sub, 18);
+    DrawText(sub, w/2 - sw/2, h/2 + 90, 18, LIGHTGRAY);
 }
 
 void Window::run(){
@@ -824,8 +1177,10 @@ void Window::drawDebugOverlay() {
     DrawText(("Quantum: " + std::string(quantumMode?"ON":"OFF")).c_str(), 20, y, fs, GREEN); y += fs+2;
     DrawText(("Flipped: " + std::string(boardFlipped?"Y":"N")).c_str(), 20, y, fs, GREEN); y += fs+2;
     DrawText(("Net: " + std::string(isNetworkGame()?"Y":"N") + " wait=" + std::string(waitingForOpponent?"Y":"N")).c_str(), 20, y, fs, GREEN); y += fs+2;
-    if (game.hasActiveSuperposition()) {
-        DrawText(("Super: active prob=" + std::to_string(game.getSuperpositionProbability()) + "%").c_str(), 20, y, fs, PURPLE);
+    DrawText(("Quantum pieces: " + std::to_string(game.getQuantumPieces().size())).c_str(), 20, y, fs, PURPLE); y += fs+2;
+    for (auto& qp : game.getQuantumPieces()) {
+        std::string line = "  #" + std::to_string(qp.id) + ": " + std::to_string(qp.branches.size()) + " branches";
+        DrawText(line.c_str(), 20, y, fs, PURPLE); y += fs+2;
     }
 }
 
@@ -863,6 +1218,30 @@ void Window::drawPromotionDialog() {
 
 void Window::performPromotion(PieceID chosen) {
     promotionPending = false;
+
+    if (promotionIsQuantumBranch) {
+        bool wasCaptureTarget = !game.isEmpty(promotionBranchDest);
+        PieceID capturedPreview = wasCaptureTarget ? game.getPieceID(promotionBranchDest) : InvalidPiece;
+        Pos resolved = game.collapse(promotionQuantumId, chosen);
+        lastMove = {promotionBranchDest, resolved};
+        audio.playQuantumCollapse();
+        if (resolved == promotionBranchDest) {
+            if (wasCaptureTarget) {
+                if (promotionColor == White) capturedByWhite.push_back(capturedPreview);
+                else capturedByBlack.push_back(capturedPreview);
+                audio.playCapture();
+            } else {
+                audio.playMove();
+            }
+        } else {
+            audio.playMiss();
+        }
+        sendNetworkCollapse(promotionQuantumId, resolved, chosen);
+        promotionIsQuantumBranch = false;
+        endTurn();
+        return;
+    }
+
     bool wasCapture = !game.isEmpty(promotionMove.end);
     game.movePiece(promotionMove, chosen);
     lastMove = promotionMove;
@@ -885,7 +1264,7 @@ void Window::drawCommitDialog() {
     DrawRectangleV(p2, {sq, sq}, Fade(PURPLE, 0.35f));
     DrawLineEx({p1.x+sq/2, p1.y+sq/2}, {p2.x+sq/2, p2.y+sq/2}, 3, Fade(PURPLE, 0.6f));
 
-    const char* title = "Quantum Superposition";
+    const char* title = (selectedQuantumId == kInvalidQuantumId) ? "Quantum Superposition" : "Split Again";
     int tw = MeasureText(title, 30);
     DrawText(title, w/2 - tw/2, h/2 - 80, 30, WHITE);
 
@@ -896,25 +1275,12 @@ void Window::drawCommitDialog() {
     Rectangle cancelR = {(float)(w/2 + 10), (float)(h/2 - 20), 110, 45};
 
     if (drawButton("Commit", commitR, mouse, clicked)) {
-        validMovePositions.clear();
-        audio.playQuantumEnter();
-        std::vector<Pos> nd = {moves.m1.end, moves.m2.end};
-        if (game.isSuperpositionOriginal(moves.m1.start) && game.hasActiveSuperposition())
-            game.addSuperpositionPositions(nd);
-        else
-            game.enterSuperposition(moves.m1.start, nd, game.getPieceID(moves.m1.start), currentPlayer);
-        if (isNetworkGame()) {
-            NetMessage qm; qm.type = NetMsgType::Quantum;
-            qm.data[0] = moves.m1.start.row; qm.data[1] = moves.m1.start.column;
-            qm.data[2] = moves.m1.end.row; qm.data[3] = moves.m1.end.column;
-            qm.data[4] = moves.m2.end.row; qm.data[5] = moves.m2.end.column;
-            net.sendMessage(qm);
-        }
-        endTurn();
+        commitSplit();
     }
     if (drawButton("Cancel", cancelR, mouse, clicked)) {
         validMovePositions.clear();
         moves = {};
+        selectedQuantumId = kInvalidQuantumId;
         gameState = selectPiece;
     }
 

@@ -5,6 +5,12 @@
 > status of each item, see **`docs/REVIEW.md`** — it's the source of truth for
 > what's been implemented, what's deferred, and what's recommended next.
 
+> **Note (Aug 2026):** The Phase 2/2.5 superposition design below (single
+> global 2-branch slot, player-chosen collapse) is being superseded. See
+> **`docs/QUANTUM_SPEC.md`** for the target architecture — recursive branch
+> splitting, multiple concurrent quantum pieces, and true random (never
+> player-chosen) collapse — and its own phased migration (Q1–Q5).
+
 ## Game Design
 
 QuantumChess is standard chess with one twist: when you move a piece, you may put it

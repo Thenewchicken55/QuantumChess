@@ -6,26 +6,33 @@ position is hidden until a **critical event** forces the quantum state to collap
 ## The Quantum Mechanic
 
 Unlike standard chess where every move is deterministic, QuantumChess lets you put
-pieces into **superposition**:
+pieces into **superposition** — and keep splitting them further:
 
 1. **Select a piece** — click one of your pieces
 2. **Pick destinations** — choose **one or two** target squares for that piece
 3. **Superposition** — if you pick two squares, your piece exists on **both squares
-   simultaneously**, shown as a ghosted overlay
-4. **Collapse** — neither player knows which square the piece is actually on until
-   a critical event reveals it:
-   - An opponent tries to **capture** the piece
-   - The piece is used to **capture** another piece
-   - The owning player **collapses it manually** by clicking a ghost square
-   - Both states collapse randomly (50/50) into one position
+   simultaneously**, shown as a ghosted overlay with its odds on each square
+4. **Split again** — on a later turn, click one of its ghost squares and give
+   it two new destinations: that branch splits into two, each carrying half
+   its previous odds, while its sibling branch is untouched. Any number of
+   your pieces can be in superposition, each with its own branch tree, at once.
+5. **Collapse** — nobody, including you, knows which branch is real until a
+   deterministic event forces the whole tree to resolve to one square (a
+   weighted random draw, never a player's choice):
+   - An opponent tries to **capture** one of its branches
+   - The piece **captures** something, **promotes**, or **delivers check**
+     from one of its branches
 
 This creates uncertainty, bluffing opportunities, and entirely new tactical depth.
+See `docs/QUANTUM_SPEC.md` for the full rules and architecture.
 
 ### Example
-Your knight at e4 can move to either f6 or g5. You select both. The knight now
-appears faded on **both** f6 and g5. If your opponent moves a pawn to attack f6 —
-the knight collapses: if it was at f6, it's captured; if at g5, it survives and the
-opponent wasted a move.
+Your knight at e4 can move to either f6 or g5. You select both — each is now 50%.
+Next turn, you split the f6 branch further into f6→h5 or f6→g8: the tree is now
+h5 (25%), g8 (25%), g5 (50%). If your opponent moves a pawn to attack g5, the
+whole tree collapses: 50% of the time the knight was really there and is
+captured; the other 50% it reveals itself safely on h5 or g8 instead, and the
+opponent wasted their move.
 
 ## Current Status
 
@@ -33,7 +40,9 @@ All core features are implemented:
 
 - Full chess rules (all piece movements, castling, en passant, **pawn promotion
   with piece choice**, check/checkmate/stalemate detection)
-- Quantum superposition with hidden state until capture/collapse
+- Quantum superposition: any number of pieces at once, recursive branch
+  splitting, always-random (never player-chosen) collapse — see
+  `docs/QUANTUM_SPEC.md`
 - Local, hot-seat, and TCP network multiplayer
 - Sound effects (move, capture, quantum enter/collapse, check, checkmate, miss)
 - Move history panel (algebraic notation), captured-pieces tray, coordinate labels
@@ -69,6 +78,14 @@ so run the binary from the project root (the `run` target does this for you).
 `CMAKE_BUILD_TYPE` defaults to `Release`. Pass `-DCMAKE_BUILD_TYPE=Debug` for a
 debug build with assertions. Compiler warnings are always on via the `qc_warnings`
 interface target.
+
+### Tests
+`Board`'s quantum mechanics have a small unit test suite (no raylib/network
+dependency):
+```bash
+cmake --build build --target QuantumChessTests -j 4
+./build/QuantumChessTests
+```
 
 ## Controls
 
