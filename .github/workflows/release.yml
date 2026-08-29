@@ -65,12 +65,19 @@ jobs:
           Copy-Item -Recurse assets package/QuantumChess/assets
           Copy-Item README.md, LICENSE package/QuantumChess/
 
-      - name: Archive (zip)
-        if: matrix.archive_ext == 'zip'
+      - name: Archive (zip, macOS)
+        if: matrix.archive_ext == 'zip' && matrix.os != 'windows-latest'
         shell: bash
         run: |
           cd package
           zip -r "../QuantumChess-${{ matrix.name }}.zip" QuantumChess
+
+      - name: Archive (zip, Windows)
+        # Git Bash on windows-latest doesn't ship a `zip` binary; PowerShell's
+        # Compress-Archive is the built-in equivalent.
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: Compress-Archive -Path package/QuantumChess -DestinationPath "QuantumChess-${{ matrix.name }}.zip"
 
       - name: Archive (tar.gz)
         if: matrix.archive_ext == 'tar.gz'
