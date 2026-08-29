@@ -51,6 +51,26 @@ All core features are implemented:
 
 See `docs/REVIEW.md` for a full code review and `docs/plan.md` for the design plan.
 
+## Downloading a release
+
+Grab the latest build for your platform from
+[Releases](https://github.com/Thenewchicken55/QuantumChess/releases) —
+`QuantumChess-macos.dmg`, `QuantumChess-Setup.exe` (Windows), or
+`QuantumChess-linux.tar.gz`.
+
+**macOS will refuse to open it the first time** with "cannot be opened
+because the developer cannot be verified." This isn't a build problem —
+it's Gatekeeper's standard treatment of any app that isn't signed with a
+paid Apple Developer ID and notarized (a $99/year Apple program this
+project isn't enrolled in). To open it anyway:
+- **System Settings → Privacy & Security**, scroll down to the Security
+  section — there's an "Open Anyway" button next to a note about
+  QuantumChess being blocked. Click it, confirm once more, and it'll open
+  (and won't ask again after that).
+- Or, from Terminal: `xattr -dr com.apple.quarantine /path/to/QuantumChess.app`
+  (wherever you dragged it, e.g. `/Applications/QuantumChess.app`), then
+  open it normally.
+
 ## Building
 
 ### Prerequisites

@@ -1,0 +1,5 @@
+// Embeds the app icon directly into QuantumChess.exe (so it shows up in
+// Explorer, the taskbar, and Alt-Tab, not just on shortcuts) — compiled in
+// via CMakeLists.txt's `if(WIN32)` block. IDI_ICON1 with the lowest resource
+// ID is what Windows uses as the executable's default icon.
+IDI_ICON1 ICON "icon.ico"

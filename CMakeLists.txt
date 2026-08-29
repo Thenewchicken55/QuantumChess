@@ -76,6 +76,9 @@ endif()
 # Windows: NetworkManager uses Winsock2 (see network.cpp).
 if(WIN32)
     target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+    # Embeds packaging/windows/icon.ico as the .exe's icon (Explorer, taskbar,
+    # Alt-Tab) — see packaging/windows/app.rc.
+    target_sources(${PROJECT_NAME} PRIVATE packaging/windows/app.rc)
 endif()
 
 # --- Install ------------------------------------------------------------------

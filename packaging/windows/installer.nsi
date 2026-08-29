@@ -13,6 +13,8 @@ InstallDirRegKey HKCU "Software\QuantumChess" "Install_Dir"
 RequestExecutionLevel admin
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "icon.ico"
+!define MUI_UNICON "icon.ico"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -35,6 +37,11 @@ Section "QuantumChess (required)" SecMain
 
     WriteRegStr HKCU "Software\QuantumChess" "Install_Dir" "$INSTDIR"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+    ; So Add/Remove Programs shows the app icon instead of a generic one.
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\QuantumChess" "DisplayIcon" "$INSTDIR\QuantumChess.exe"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\QuantumChess" "DisplayName" "QuantumChess"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\QuantumChess" "UninstallString" "$INSTDIR\Uninstall.exe"
 
     CreateDirectory "$SMPROGRAMS\QuantumChess"
     CreateShortcut "$SMPROGRAMS\QuantumChess\QuantumChess.lnk" "$INSTDIR\QuantumChess.exe"
@@ -59,4 +66,5 @@ Section "Uninstall"
     Delete "$DESKTOP\QuantumChess.lnk"
 
     DeleteRegKey HKCU "Software\QuantumChess"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\QuantumChess"
 SectionEnd

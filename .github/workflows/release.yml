@@ -51,7 +51,20 @@ jobs:
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp build/QuantumChess "$APP/Contents/MacOS/QuantumChess"
           cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+          cp packaging/macos/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
           cp -R assets "$APP/Contents/Resources/assets"
+
+      # Ad-hoc signing (no paid Apple Developer account needed — "-" means
+      # "just sign it, no identity"). This does NOT remove the Gatekeeper
+      # "cannot be opened because the developer cannot be verified" warning
+      # for internet-downloaded files — that specifically requires a paid
+      # Developer ID certificate plus notarization. What it does do: gives
+      # the bundle a valid signature so macOS treats it as a normal (if
+      # unverified) app rather than an ad-hoc-unsigned blob, which avoids a
+      # separate "app is damaged" failure mode some macOS versions show for
+      # unsigned universal binaries.
+      - name: Ad-hoc sign the app bundle
+        run: codesign --force --deep --sign - package/QuantumChess.app
 
       - name: Build .dmg
         run: |
@@ -146,3 +159,12 @@ jobs:
         with:
           files: artifacts/**/*
           generate_release_notes: true
+          body: |
+            **macOS users:** the .dmg isn't signed with a paid Apple
+            Developer ID, so Gatekeeper will refuse to open it the first
+            time ("cannot be opened because the developer cannot be
+            verified"). To open it anyway: **System Settings → Privacy &
+            Security**, scroll to the Security section, and click
+            "Open Anyway" next to the note about QuantumChess — or run
+            `xattr -dr com.apple.quarantine /Applications/QuantumChess.app`
+            from Terminal. See the README for details.

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2a1350"/>
+      <stop offset="100%" stop-color="#150a2e"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+
+  <!-- entanglement line between the real piece and its ghost -->
+  <line x1="430" y1="560" x2="740" y2="360" stroke="#c9a8ff" stroke-width="14" stroke-linecap="round" opacity="0.6"/>
+
+  <!-- ghost knight, upper-right position -->
+  <text x="740" y="470" font-size="380" text-anchor="middle" fill="#d9c4ff" opacity="0.5">&#9822;</text>
+
+  <!-- solid "real" knight, lower-left -->
+  <text x="430" y="720" font-size="620" text-anchor="middle" fill="#ffffff">&#9822;</text>
+</svg>
