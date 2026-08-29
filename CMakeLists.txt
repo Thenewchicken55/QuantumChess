@@ -73,6 +73,11 @@ if(APPLE)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${OPENGL_LIBRARY})
 endif()
 
+# Windows: NetworkManager uses Winsock2 (see network.cpp).
+if(WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+endif()
+
 # --- Install ------------------------------------------------------------------
 install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin)
 install(DIRECTORY assets DESTINATION share/quantumchess)

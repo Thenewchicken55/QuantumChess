@@ -1,10 +1,35 @@
 #include "network.h"
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <netdb.h>
+
+// Sockets are POSIX everywhere except Windows, which needs Winsock2 instead
+// of sys/socket.h et al., plus explicit library init/cleanup and a couple of
+// renamed calls (closesocket instead of close, ioctlsocket instead of
+// fcntl). Everything below this block is written against the POSIX names;
+// the Windows branch just makes those names resolve to the Winsock2
+// equivalents.
+#ifdef _WIN32
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+    #pragma comment(lib, "ws2_32.lib")
+    using socklen_t = int;
+    static inline int closeSocket(int fd) { return closesocket(fd); }
+    static int setNonBlocking(int fd) {
+        u_long mode = 1;
+        return ioctlsocket(fd, FIONBIO, &mode);
+    }
+#else
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <arpa/inet.h>
+    #include <unistd.h>
+    #include <fcntl.h>
+    #include <netdb.h>
+    static inline int closeSocket(int fd) { return close(fd); }
+    static int setNonBlocking(int fd) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+#endif
+
 #include <cstring>
 #include <cstdio>
 #include <cerrno>
@@ -12,13 +37,18 @@
 #include <thread>
 #include <sstream>
 
-NetworkManager::~NetworkManager() {
-    disconnect();
+NetworkManager::NetworkManager() {
+#ifdef _WIN32
+    WSADATA wsaData;
+    WSAStartup(MAKEWORD(2, 2), &wsaData);
+#endif
 }
 
-static int setNonBlocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+NetworkManager::~NetworkManager() {
+    disconnect();
+#ifdef _WIN32
+    WSACleanup();
+#endif
 }
 
 // Splits a line on '|' into tokens (no empty-token collapsing needed — every
@@ -37,11 +67,13 @@ static int toInt(const std::vector<std::string>& t, size_t i, int fallback = -1)
 }
 
 bool NetworkManager::startHost(int port) {
-    listenSocket = socket(AF_INET, SOCK_STREAM, 0);
+    listenSocket = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
     if (listenSocket < 0) return false;
 
     int opt = 1;
-    setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    // Windows' setsockopt wants a `const char*` optval; POSIX's `const void*`
+    // happily accepts the same reinterpret_cast.
+    setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -49,7 +81,7 @@ bool NetworkManager::startHost(int port) {
     addr.sin_port = htons(port);
 
     if (bind(listenSocket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        close(listenSocket);
+        closeSocket(listenSocket);
         listenSocket = -1;
         return false;
     }
@@ -71,12 +103,12 @@ bool NetworkManager::connectToHost(const char* host, int port) {
 }
 
 int NetworkManager::connectSocket(const char* host, int port) {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    int sock = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
     if (sock < 0) return -1;
 
     hostent* server = gethostbyname(host);
     if (!server) {
-        close(sock);
+        closeSocket(sock);
         return -1;
     }
 
@@ -86,7 +118,7 @@ int NetworkManager::connectSocket(const char* host, int port) {
     addr.sin_port = htons(port);
 
     if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        close(sock);
+        closeSocket(sock);
         return -1;
     }
 
@@ -98,11 +130,11 @@ void NetworkManager::disconnect() {
     if (listenThread.joinable())
         listenThread.join();
     if (clientSocket >= 0) {
-        close(clientSocket);
+        closeSocket(clientSocket);
         clientSocket = -1;
     }
     if (listenSocket >= 0) {
-        close(listenSocket);
+        closeSocket(listenSocket);
         listenSocket = -1;
     }
     role = NetworkRole::None;
@@ -168,8 +200,10 @@ bool NetworkManager::sendMessage(const NetMessage& msg) {
     }
     line += "\n";
 
-    ssize_t sent = send(fd, line.c_str(), line.size(), 0);
-    return sent == static_cast<ssize_t>(line.size());
+    // Windows' send() takes an `int` length (not size_t); our lines are
+    // always tiny, so the narrowing cast is safe.
+    int sent = send(fd, line.c_str(), static_cast<int>(line.size()), 0);
+    return sent == static_cast<int>(line.size());
 }
 
 NetMessage NetworkManager::receiveMessage() {
@@ -179,7 +213,7 @@ NetMessage NetworkManager::receiveMessage() {
         if (clientSocket < 0) {
             sockaddr_in clientAddr{};
             socklen_t clientLen = sizeof(clientAddr);
-            int newSock = accept(listenSocket, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+            int newSock = static_cast<int>(accept(listenSocket, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen));
             if (newSock >= 0) {
                 setNonBlocking(newSock);
                 clientSocket = newSock;
@@ -190,8 +224,8 @@ NetMessage NetworkManager::receiveMessage() {
     int fd = clientSocket;
     if (fd < 0) return msg;
 
-    ssize_t n = recv(fd, partialBuf.data() + partialLen,
-                     static_cast<int>(partialBuf.size()) - partialLen - 1, 0);
+    int n = recv(fd, partialBuf.data() + partialLen,
+                 static_cast<int>(partialBuf.size()) - partialLen - 1, 0);
     if (n <= 0) return msg;
 
     partialLen += static_cast<int>(n);

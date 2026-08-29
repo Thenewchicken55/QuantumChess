@@ -63,7 +63,9 @@ class NetworkManager {
     int connectSocket(const char* host, int port);
 
 public:
-    NetworkManager() = default;
+    // Non-default: on Windows this calls WSAStartup (undone by the
+    // destructor's WSACleanup); a no-op on POSIX platforms.
+    NetworkManager();
     ~NetworkManager();
 
     bool startHost(int port = 5555);
