@@ -1,20 +1,20 @@
 #include "audio.h"
+#include "paths.h"
 #include <string>
-
-const std::string ASSET_PREFIX = "assets/";
 
 AudioManager::AudioManager() {}
 
 void AudioManager::init() {
-    moveSound = loadSound((ASSET_PREFIX + "move.wav").c_str());
-    captureSound = loadSound((ASSET_PREFIX + "capture.wav").c_str());
-    quantumEnterSound = loadSound((ASSET_PREFIX + "quantum_enter.wav").c_str());
-    quantumCollapseSound = loadSound((ASSET_PREFIX + "quantum_collapse.wav").c_str());
-    checkSound = loadSound((ASSET_PREFIX + "check.wav").c_str());
-    checkmateSound = loadSound((ASSET_PREFIX + "checkmate.wav").c_str());
-    missSound = loadSound((ASSET_PREFIX + "miss.wav").c_str());
-    buttonClickSound = loadSound((ASSET_PREFIX + "button_click.wav").c_str());
-    moveInvalidSound = loadSound((ASSET_PREFIX + "move_invalid.wav").c_str());
+    const std::string prefix = getAssetsDir();
+    moveSound = loadSound((prefix + "move.wav").c_str());
+    captureSound = loadSound((prefix + "capture.wav").c_str());
+    quantumEnterSound = loadSound((prefix + "quantum_enter.wav").c_str());
+    quantumCollapseSound = loadSound((prefix + "quantum_collapse.wav").c_str());
+    checkSound = loadSound((prefix + "check.wav").c_str());
+    checkmateSound = loadSound((prefix + "checkmate.wav").c_str());
+    missSound = loadSound((prefix + "miss.wav").c_str());
+    buttonClickSound = loadSound((prefix + "button_click.wav").c_str());
+    moveInvalidSound = loadSound((prefix + "move_invalid.wav").c_str());
 }
 
 AudioManager::~AudioManager() {

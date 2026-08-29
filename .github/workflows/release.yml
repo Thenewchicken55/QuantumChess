@@ -14,26 +14,79 @@ on:
   workflow_dispatch: {}
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            name: macos
-            archive_ext: zip
-          - os: ubuntu-latest
-            name: linux
-            archive_ext: tar.gz
-          - os: windows-latest
-            name: windows
-            archive_ext: zip
-    runs-on: ${{ matrix.os }}
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # A single binary containing both architectures, so one .dmg works on
+      # both Intel and Apple Silicon Macs.
+      - name: Configure (universal binary)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Build
+        run: cmake --build build --target QuantumChess -j 4
+
+      - name: Verify universal binary
+        run: lipo -info build/QuantumChess
+
+      - name: Assemble .app bundle
+        run: |
+          APP=package/QuantumChess.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp build/QuantumChess "$APP/Contents/MacOS/QuantumChess"
+          cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+          cp -R assets "$APP/Contents/Resources/assets"
+
+      - name: Build .dmg
+        run: |
+          mkdir -p dmg-root
+          cp -R package/QuantumChess.app dmg-root/
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname "QuantumChess" -srcfolder dmg-root -ov -format UDZO QuantumChess-macos.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuantumChess-macos
+          path: QuantumChess-macos.dmg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --target QuantumChess --config Release -j 4
+
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Stage installer inputs
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse -Filter QuantumChess.exe -Path build | Select-Object -First 1
+          Copy-Item $exe.FullName packaging/windows/QuantumChess.exe
+          Copy-Item -Recurse assets packaging/windows/assets
+          Copy-Item README.md, LICENSE packaging/windows/
+
+      - name: Build installer
+        shell: cmd
+        run: '"C:\Program Files (x86)\NSIS\makensis.exe" packaging\windows\installer.nsi'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuantumChess-windows
+          path: packaging/windows/QuantumChess-Setup.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux build dependencies
-        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -44,55 +97,27 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build build --target QuantumChess --config Release -j 4
+        run: cmake --build build --target QuantumChess -j 4
 
-      - name: Stage package (macOS/Linux)
-        if: matrix.os != 'windows-latest'
-        shell: bash
+      - name: Stage package
         run: |
           mkdir -p package/QuantumChess
           cp build/QuantumChess package/QuantumChess/
           cp -R assets package/QuantumChess/assets
           cp README.md LICENSE package/QuantumChess/
 
-      - name: Stage package (Windows)
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path package/QuantumChess -Force | Out-Null
-          $exe = Get-ChildItem -Recurse -Filter QuantumChess.exe -Path build | Select-Object -First 1
-          Copy-Item $exe.FullName package/QuantumChess/
-          Copy-Item -Recurse assets package/QuantumChess/assets
-          Copy-Item README.md, LICENSE package/QuantumChess/
-
-      - name: Archive (zip, macOS)
-        if: matrix.archive_ext == 'zip' && matrix.os != 'windows-latest'
-        shell: bash
+      - name: Archive
         run: |
           cd package
-          zip -r "../QuantumChess-${{ matrix.name }}.zip" QuantumChess
-
-      - name: Archive (zip, Windows)
-        # Git Bash on windows-latest doesn't ship a `zip` binary; PowerShell's
-        # Compress-Archive is the built-in equivalent.
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: Compress-Archive -Path package/QuantumChess -DestinationPath "QuantumChess-${{ matrix.name }}.zip"
-
-      - name: Archive (tar.gz)
-        if: matrix.archive_ext == 'tar.gz'
-        shell: bash
-        run: |
-          cd package
-          tar -czf "../QuantumChess-${{ matrix.name }}.tar.gz" QuantumChess
+          tar -czf ../QuantumChess-linux.tar.gz QuantumChess
 
       - uses: actions/upload-artifact@v4
         with:
-          name: QuantumChess-${{ matrix.name }}
-          path: QuantumChess-${{ matrix.name }}.${{ matrix.archive_ext }}
+          name: QuantumChess-linux
+          path: QuantumChess-linux.tar.gz
 
   release:
-    needs: build
+    needs: [build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

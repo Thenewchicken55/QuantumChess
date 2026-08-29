@@ -1,5 +1,6 @@
 #include "window.h"
 #include "board.h"
+#include "paths.h"
 #include "raymath.h"
 #include "raylib.h"
 #include <iostream>
@@ -1163,18 +1164,18 @@ void Window::highlightSquare(Pos p, Color c){
 
 void Window::loadSprites(){
     sprites.resize(12);
-    const char* paths[12] = {
-        "assets/wk.png", "assets/wq.png", "assets/wb.png",
-        "assets/wn.png", "assets/wr.png", "assets/wp.png",
-        "assets/bk.png", "assets/bq.png", "assets/bb.png",
-        "assets/bn.png", "assets/br.png", "assets/bp.png"
+    const std::string prefix = getAssetsDir();
+    const std::string names[12] = {
+        "wk.png", "wq.png", "wb.png", "wn.png", "wr.png", "wp.png",
+        "bk.png", "bq.png", "bb.png", "bn.png", "br.png", "bp.png"
     };
     const PieceID order[12] = {WKing,WQueen,WBishop,WKnight,WRook,WPawn,
                                BKing,BQueen,BBishop,BKnight,BRook,BPawn};
     for (int i=0;i<12;i++) {
-        sprites[order[i]] = LoadTexture(paths[i]);
+        std::string path = prefix + names[i];
+        sprites[order[i]] = LoadTexture(path.c_str());
         if (sprites[order[i]].id == 0) {
-            TraceLog(LOG_WARNING, "Failed to load texture: %s", paths[i]);
+            TraceLog(LOG_WARNING, "Failed to load texture: %s", path.c_str());
         }
     }
 }
