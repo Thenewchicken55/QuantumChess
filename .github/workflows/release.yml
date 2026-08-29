@@ -159,6 +159,7 @@ jobs:
         with:
           files: artifacts/**/*
           generate_release_notes: true
+          append_body: true
           body: |
             **macOS users:** the .dmg isn't signed with a paid Apple
             Developer ID, so Gatekeeper will refuse to open it the first
