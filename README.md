@@ -126,7 +126,6 @@ cmake --build build --target QuantumChessTests -j 4
 | `R` | Restart game (local / hot-seat only) |
 | `M` | Toggle audio mute |
 | `F1` | Toggle debug overlay (FPS, state, coords) |
-| `L` / `H` / `O` / `J` | Title-screen shortcuts: Local / Hot-seat / hOst / Join |
 | Escape | Back / quit (context-sensitive) |
 
 ## Game Modes

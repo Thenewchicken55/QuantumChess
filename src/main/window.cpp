@@ -22,23 +22,41 @@ static bool drawButton(const char* label, Rectangle r, Vector2 mouse, bool click
     Color bg = hover ? GRAY : DARKGRAY;
     DrawRectangleRec(r, bg);
     DrawRectangleLines(r.x, r.y, r.width, r.height, BLACK);
-    DrawText(label, (int)(r.x + (r.width - MeasureText(label, 22)) / 2),
-             (int)(r.y + (r.height - 22) / 2), 22, WHITE);
+    // Scaled to the button's own height (clamped) rather than a fixed 22, so
+    // buttons stay legible instead of overflowing when a screen is small
+    // enough that callers had to shrink the box itself.
+    int fs = std::max(12, std::min(22, (int)(r.height * 0.42f)));
+    DrawText(label, (int)(r.x + (r.width - MeasureText(label, fs)) / 2),
+             (int)(r.y + (r.height - fs) / 2), fs, WHITE);
     return hover && clicked;
 }
 
+// --- Responsive layout ---
+// The title/setup screens used to position everything from two independent
+// anchors (the title at a fixed h/4, everything else at h/2 + a hardcoded
+// offset) that were never checked against each other — they collided at the
+// *default* window size, let alone a small one. Every position below is now
+// derived from where the title actually ends, scaled by window size, so nothing
+// is anchored to a number that was only ever eyeballed at one resolution.
+static float uiScale(int w, int h) {
+    float s = std::min(w / 900.0f, h / 700.0f);
+    return std::max(0.55f, std::min(1.5f, s));
+}
+static int titleFontSize(int w, int h) { return (int)(56 * uiScale(w, h)); }
+static int titleTopY(int w, int h) { return (int)(28 * uiScale(w, h)); }
+// Where content below the title may safely start.
+static int contentTopY(int w, int h) {
+    return titleTopY(w, h) + titleFontSize(w, h) + (int)(30 * uiScale(w, h));
+}
+
 // Title-screen button layout so render and click handlers stay in sync.
-struct TitleButton { const char* label; int dy; };
-static const TitleButton kTitleButtons[] = {
-    {"Local Game", -80},
-    {"Hot-Seat",   -10},
-    {"Host Game",   60},
-    {"Join Game",  130},
-};
+static const char* kTitleButtons[] = {"Local Game", "Hot-Seat", "Host Game", "Join Game"};
 static Rectangle titleButtonRect(int index, int w, int h) {
-    const int bw = 240, bh = 50;
-    return {(float)(w/2 - bw/2), (float)(h/2 + kTitleButtons[index].dy - bh/2),
-            (float)bw, (float)bh};
+    float s = uiScale(w, h);
+    int bw = (int)(240 * s), bh = (int)(50 * s);
+    int rowGap = (int)(66 * s);
+    int top = contentTopY(w, h) + (int)(20 * s);
+    return {(float)(w/2 - bw/2), (float)(top + index * rowGap), (float)bw, (float)bh};
 }
 
 // --- Setup-screen layout ---
@@ -46,29 +64,48 @@ static Rectangle titleButtonRect(int index, int w, int h) {
 // function here, used identically by renderSetupScreen(), handleSetupClick(),
 // and handleSetupKeyInput() — so the drawn layout and the click targets can
 // never drift apart (that mismatch is what caused the label/input overlap
-// bug in the network setup screen).
+// bug in the network setup screen). Each rect is derived from the one before
+// it (never from an independent h/2-based offset), so the chain can't drift
+// apart from the title either.
 static Rectangle setupNameFieldRect(int w, int h) {
-    return {(float)(w/2 - 150), (float)(h/2 - 168), 300, 42};
+    float s = uiScale(w, h);
+    int fw = (int)(300 * s), fh = (int)(42 * s);
+    int top = contentTopY(w, h) + (int)(26 * s); // room for the label drawn above it
+    return {(float)(w/2 - fw/2), (float)top, (float)fw, (float)fh};
 }
 // Local/hot-seat mode's second name field (Black); reused as the layout slot
 // for whatever the network modes need there (see below).
 static Rectangle setupSecondFieldRect(int w, int h) {
-    return {(float)(w/2 - 150), (float)(h/2 - 90), 300, 42};
+    Rectangle f = setupNameFieldRect(w, h);
+    float s = uiScale(w, h);
+    return {f.x, f.y + f.height + (int)(56 * s), f.width, f.height};
 }
 // Host mode: read-only display of this machine's address, with a Copy
-// button beside it — narrower than a normal field to leave room.
+// button beside it — narrower than a normal field to leave room. Shares the
+// second field's row (same y), just a different width/x so the pair stays
+// centered as a group.
 static Rectangle setupIPDisplayRect(int w, int h) {
-    return {(float)(w/2 - 166), (float)(h/2 - 90), 240, 42};
+    Rectangle row = setupSecondFieldRect(w, h);
+    float s = uiScale(w, h);
+    float bw = 240 * s, copyW = 80 * s, gap = 12 * s;
+    return {(float)(w/2 - (bw + gap + copyW) / 2), row.y, bw, row.height};
 }
 static Rectangle setupCopyButtonRect(int w, int h) {
     Rectangle f = setupIPDisplayRect(w, h);
-    return {f.x + f.width + 12, f.y, 80, f.height};
+    float s = uiScale(w, h);
+    return {f.x + f.width + 12 * s, f.y, 80 * s, f.height};
 }
 static Rectangle setupPrimaryButtonRect(int w, int h) {
-    return {(float)(w/2 - 110), (float)(h/2 + 130), 220, 46};
+    Rectangle row2 = setupSecondFieldRect(w, h);
+    float s = uiScale(w, h);
+    int bw = (int)(220 * s), bh = (int)(46 * s);
+    int gap = (int)(90 * s); // room for host/client status text between them
+    return {(float)(w/2 - bw/2), row2.y + row2.height + gap, (float)bw, (float)bh};
 }
 static Rectangle setupBackButtonRect(int w, int h) {
-    return {(float)(w/2 - 110), (float)(h - 90), 220, 50};
+    float s = uiScale(w, h);
+    int bw = (int)(220 * s), bh = (int)(50 * s);
+    return {(float)(w/2 - bw/2), (float)(h - (int)(90 * s)), (float)bw, (float)bh};
 }
 
 // One hue per simultaneous quantum piece so unrelated quantum pieces' ghosts
@@ -83,6 +120,9 @@ Window::Window()
     : rng(std::chrono::steady_clock::now().time_since_epoch().count()) {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
     InitWindow(screenWidth, screenHeight, "Quantum Chess");
+    // Below this, the responsive layout's own scale clamp can't buy back
+    // enough room to keep the board and panels from fighting each other.
+    SetWindowMinSize(640, 480);
     SetExitKey(0); // handle ESC ourselves so it can navigate screens
     SetTargetFPS(60);
     int mon = GetCurrentMonitor();
@@ -132,19 +172,16 @@ void Window::highlightMovesSelected() {
 void Window::renderTitleScreen() {
     int w=GetScreenWidth(), h=GetScreenHeight();
     Vector2 mouse = getMouse();
-    DrawText("Quantum Chess", w/2-MeasureText("Quantum Chess",60)/2, h/4, 60, DARKGRAY);
+    int tfs = titleFontSize(w, h);
+    DrawText("Quantum Chess", w/2-MeasureText("Quantum Chess",tfs)/2, titleTopY(w,h), tfs, DARKGRAY);
 
     bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     for (int i=0;i<4;i++) {
         Rectangle r = titleButtonRect(i, w, h);
-        if (drawButton(kTitleButtons[i].label, r, mouse, clicked)) {
-            // Handled in handleTitleClick; nothing to do here but we still draw
-            // so hover feedback is visible before the screen transitions.
-        }
+        drawButton(kTitleButtons[i], r, mouse, clicked);
+        // Click handling lives in handleTitleClick(); drawButton() here is
+        // only for hover/press visual feedback.
     }
-    DrawText("Click a button or press L/H/O/J",
-             w/2-MeasureText("Click a button or press L/H/O/J",18)/2,
-             h-50, 18, GRAY);
 
     if (net.getRole()==NetworkRole::Host) {
         Rectangle r = titleButtonRect(2, w, h);
@@ -160,13 +197,15 @@ void Window::renderTitleScreen() {
 // typed value or a greyed-out placeholder when empty and unfocused.
 static void drawSetupField(Rectangle r, const char* label, const std::string& value,
                             const char* placeholder, bool focused) {
-    DrawText(label, (int)r.x, (int)r.y - 22, 18, DARKGRAY);
+    int labelFs = std::max(12, std::min(18, (int)(r.height * 0.32f)));
+    int valueFs = std::max(13, std::min(20, (int)(r.height * 0.42f)));
+    DrawText(label, (int)r.x, (int)(r.y - labelFs - 4), labelFs, DARKGRAY);
     DrawRectangleRec(r, focused ? LIGHTGRAY : WHITE);
     DrawRectangleLines((int)r.x, (int)r.y, (int)r.width, (int)r.height, DARKGRAY);
     if (value.empty() && !focused && placeholder) {
-        DrawText(placeholder, (int)r.x + 8, (int)(r.y + r.height/2 - 10), 20, GRAY);
+        DrawText(placeholder, (int)r.x + 8, (int)(r.y + r.height/2 - valueFs/2), valueFs, GRAY);
     } else {
-        DrawText(value.c_str(), (int)r.x + 8, (int)(r.y + r.height/2 - 10), 20, BLACK);
+        DrawText(value.c_str(), (int)r.x + 8, (int)(r.y + r.height/2 - valueFs/2), valueFs, BLACK);
     }
 }
 
@@ -175,7 +214,8 @@ void Window::renderSetupScreen() {
     Vector2 mouse = getMouse();
     bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     const char* title = (gameMode==MODE_NETWORK_HOST||gameMode==MODE_NETWORK_CLIENT)?"Network Setup":"Player Setup";
-    DrawText(title, w/2-MeasureText(title,50)/2, h/4-40, 50, DARKGRAY);
+    int tfs = titleFontSize(w, h);
+    DrawText(title, w/2-MeasureText(title,tfs)/2, titleTopY(w,h), tfs, DARKGRAY);
 
     if (gameMode==MODE_NETWORK_CLIENT) {
         drawSetupField(setupNameFieldRect(w,h), "Your name:", playerNameWhite, "Player", nameInputActive==0);
@@ -206,7 +246,8 @@ void Window::renderSetupScreen() {
             ? "Player connected! Click Start or press Enter."
             : "Waiting for a player to join" + std::string((((int)GetTime())%3)+1, '.');
         Color statusColor = net.isConnected() ? GREEN : GRAY;
-        DrawText(status.c_str(), w/2-MeasureText(status.c_str(),18)/2, h/2+40, 18, statusColor);
+        Rectangle row2 = setupSecondFieldRect(w,h);
+        DrawText(status.c_str(), w/2-MeasureText(status.c_str(),18)/2, (int)(row2.y+row2.height+16), 18, statusColor);
 
         Rectangle sb = setupPrimaryButtonRect(w,h);
         drawButton(net.isConnected()?"Start Game":"Waiting...", sb, mouse, net.isConnected()&&clicked);
@@ -639,15 +680,6 @@ void Window::pollEvents() {
     if (IsWindowResized()) resizedWindow();
     if (IsKeyPressed(KEY_F1)) showDebug = !showDebug;
     if (currentScreen==SCREEN_TITLE) {
-        if (IsKeyPressed(KEY_L)) { gameMode=MODE_LOCAL; currentScreen=SCREEN_SETUP; audio.playButtonClick(); }
-        else if (IsKeyPressed(KEY_H)) { gameMode=MODE_HOTSEAT; currentScreen=SCREEN_SETUP; audio.playButtonClick(); }
-        else if (IsKeyPressed(KEY_O)) {
-            gameMode=MODE_NETWORK_HOST;
-            if (net.startHost()) { networkStatus.clear(); hostLocalIP = net.getLocalIP(); }
-            else networkStatus = "Couldn't start hosting (port 5555 busy?)";
-            currentScreen=SCREEN_SETUP; audio.playButtonClick();
-        }
-        else if (IsKeyPressed(KEY_J)) { gameMode=MODE_NETWORK_CLIENT; currentScreen=SCREEN_SETUP; audio.playButtonClick(); }
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) handleTitleClick();
         if (net.getRole()==NetworkRole::Host&&net.isConnected()&&gameMode==MODE_NETWORK_HOST) currentScreen=SCREEN_SETUP;
     } else if (currentScreen==SCREEN_SETUP) {
@@ -1183,20 +1215,27 @@ void Window::loadSprites(){
 void Window::drawCoordinateLabels() {
     float sq = boardWidth / 8;
     int fs = std::max(12, (int)(sq / 6));
-    const char* files = "abcdefgh";
-    const char* ranks = "12345678";
+    const char files[8] = {'a','b','c','d','e','f','g','h'};
+    const char ranks[8] = {'1','2','3','4','5','6','7','8'};
 
     for (int i = 0; i < 8; i++) {
         int logicalCol = boardFlipped ? (7 - i) : i;
         int logicalRow = boardFlipped ? (7 - i) : i;
 
-        Vector2 filePos = {boardStart.x + i * sq + sq / 2 - MeasureText(&files[logicalCol], fs) / 2,
-                           boardEnd.y + 4};
-        DrawText(&files[logicalCol], (int)filePos.x, (int)filePos.y, fs, DARKGRAY);
+        // Single-character, null-terminated strings — passing &files[i]
+        // directly to DrawText (the previous approach) prints everything
+        // from that offset to the end of the literal, not just one letter,
+        // which is why the labels used to read "abcdefgh", "bcdefgh", ...
+        char fileStr[2] = {files[logicalCol], '\0'};
+        char rankStr[2] = {ranks[logicalRow], '\0'};
 
-        Vector2 rankPos = {boardStart.x - MeasureText(&ranks[logicalRow], fs) - 6,
+        Vector2 filePos = {boardStart.x + i * sq + sq / 2 - MeasureText(fileStr, fs) / 2,
+                           boardEnd.y + 4};
+        DrawText(fileStr, (int)filePos.x, (int)filePos.y, fs, DARKGRAY);
+
+        Vector2 rankPos = {boardStart.x - MeasureText(rankStr, fs) - 6,
                            boardStart.y + i * sq + sq / 2 - fs / 2};
-        DrawText(&ranks[logicalRow], (int)rankPos.x, (int)rankPos.y, fs, DARKGRAY);
+        DrawText(rankStr, (int)rankPos.x, (int)rankPos.y, fs, DARKGRAY);
     }
 }
 
@@ -1223,7 +1262,11 @@ void Window::drawMoveHistoryPanel() {
 void Window::drawCapturedPiecesPanel() {
     float sq = boardWidth/8;
     int iconSize = (int)(sq/3);
-    int y = (int)boardEnd.y + 8;
+    // The file coordinate labels (drawCoordinateLabels) are drawn at
+    // boardEnd.y+4 with this same font-size formula; start below them
+    // instead of right on top of them.
+    int coordFs = std::max(12, (int)(sq / 6));
+    int y = (int)boardEnd.y + coordFs + 10;
     int x = (int)boardStart.x;
     if (y + iconSize > GetScreenHeight()) return;
     DrawText("Captured:", x, y, 14, DARKGRAY);
