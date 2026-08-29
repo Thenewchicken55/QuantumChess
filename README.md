@@ -58,18 +58,27 @@ Grab the latest build for your platform from
 `QuantumChess-macos.dmg`, `QuantumChess-Setup.exe` (Windows), or
 `QuantumChess-linux.tar.gz`.
 
-**macOS will refuse to open it the first time** with "cannot be opened
-because the developer cannot be verified." This isn't a build problem —
-it's Gatekeeper's standard treatment of any app that isn't signed with a
-paid Apple Developer ID and notarized (a $99/year Apple program this
-project isn't enrolled in). To open it anyway:
-- **System Settings → Privacy & Security**, scroll down to the Security
-  section — there's an "Open Anyway" button next to a note about
-  QuantumChess being blocked. Click it, confirm once more, and it'll open
-  (and won't ask again after that).
-- Or, from Terminal: `xattr -dr com.apple.quarantine /path/to/QuantumChess.app`
-  (wherever you dragged it, e.g. `/Applications/QuantumChess.app`), then
-  open it normally.
+**macOS will refuse to open it the first time.** Depending on your macOS
+version you'll see either "cannot be opened because the developer cannot
+be verified" or (on Sequoia and later) "Apple cannot check it for
+malicious software" with only "Show in Finder"/"OK" and no bypass button
+at all. Neither is a build problem — it's Gatekeeper's standard treatment
+of any app that isn't signed with a paid Apple Developer ID and notarized
+(a $99/year Apple program this project isn't enrolled in). The reliable
+fix, regardless of which dialog you get:
+
+1. Move `QuantumChess.app` to `/Applications` (or wherever you want it).
+2. Open Terminal and run:
+   ```
+   xattr -dr com.apple.quarantine /Applications/QuantumChess.app
+   ```
+   (adjust the path if you put it somewhere else)
+3. Open it normally from now on — no more warning.
+
+If you'd rather not use Terminal, try **System Settings → Privacy &
+Security**, scroll to the Security section, and look for an "Open Anyway"
+button next to a note about QuantumChess — this only appears after a
+blocked launch attempt, and not on every macOS version.
 
 ## Building
 

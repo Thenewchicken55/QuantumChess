@@ -163,9 +163,11 @@ jobs:
           body: |
             **macOS users:** the .dmg isn't signed with a paid Apple
             Developer ID, so Gatekeeper will refuse to open it the first
-            time ("cannot be opened because the developer cannot be
-            verified"). To open it anyway: **System Settings → Privacy &
-            Security**, scroll to the Security section, and click
-            "Open Anyway" next to the note about QuantumChess — or run
+            time — you'll see either "cannot be opened because the
+            developer cannot be verified" or (Sequoia+) "Apple cannot
+            check it for malicious software" with no bypass button at
+            all. The reliable fix on any macOS version: move
+            QuantumChess.app to /Applications, then in Terminal run
             `xattr -dr com.apple.quarantine /Applications/QuantumChess.app`
-            from Terminal. See the README for details.
+            and open it normally from then on. See the README for details
+            (and a System Settings alternative, on versions that offer one).
