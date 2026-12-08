@@ -90,6 +90,8 @@ install(DIRECTORY assets DESTINATION share/quantumchess)
 # a small dependency-free harness (tests/test_main.cpp) rather than Catch2 —
 # no network access was available to FetchContent it when this was written.
 # Board/Piece don't depend on raylib, so this target doesn't link it either.
+enable_testing()
+
 add_executable(QuantumChessTests
     tests/test_main.cpp
     src/main/board.cpp
@@ -100,7 +102,9 @@ target_include_directories(QuantumChessTests PRIVATE include/main include/pieces
 target_link_libraries(QuantumChessTests PRIVATE qc_warnings)
 target_compile_features(QuantumChessTests PRIVATE cxx_std_17)
 
-add_custom_target(test
-    COMMAND $<TARGET_FILE:QuantumChessTests>
+add_test(NAME quantum_chess_tests COMMAND QuantumChessTests)
+
+add_custom_target(run_tests
+    COMMAND ${CMAKE_CTEST_COMMAND} --test-dir ${CMAKE_BINARY_DIR} -C $<CONFIG> --output-on-failure
     DEPENDS QuantumChessTests
 )
