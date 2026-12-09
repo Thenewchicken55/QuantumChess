@@ -89,6 +89,12 @@ jobs:
       - name: Build
         run: cmake --build build --target QuantumChess --config Release -j 4
 
+      - name: Build and run tests
+        shell: bash
+        run: |
+          cmake --build build --target QuantumChessTests --config Release -j 4
+          ctest --test-dir build -C Release --output-on-failure
+
       - name: Install NSIS
         run: choco install nsis -y --no-progress
 
@@ -126,6 +132,11 @@ jobs:
 
       - name: Build
         run: cmake --build build --target QuantumChess -j 4
+
+      - name: Build and run tests
+        run: |
+          cmake --build build --target QuantumChessTests -j 4
+          ctest --test-dir build --output-on-failure
 
       - name: Stage package
         run: |
